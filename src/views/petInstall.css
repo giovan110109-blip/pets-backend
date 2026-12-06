@@ -1,0 +1,264 @@
+.pet-install {
+  color-scheme: light;
+  --theme-bg: #fbf5ec;
+  --theme-bg-muted: #f1e5d8;
+  --theme-text-primary: #332015;
+  --theme-text-muted: #735b4b;
+  --theme-border: rgba(91, 46, 22, 0.14);
+  --theme-danger: #b91c1c;
+  --pet-action: #ad3b19;
+  --pet-action-hover: #903013;
+  --pet-on-action: #fffaf2;
+  --pet-glow: #ffdbac;
+  --pet-dusk: #f2b77f;
+  --pet-window: #fff2da;
+  --pet-art-line: #bc7952;
+  --pet-shadow: #66320f2b;
+  --pet-inset: clamp(20px, 5.5vw, 60px);
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  margin: 0;
+  background: var(--theme-bg);
+  color: var(--theme-text-primary);
+  font: 400 16px/1.5 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  .pet-install {
+    color-scheme: dark;
+    --theme-bg: #1d1612;
+    --theme-bg-muted: #392b22;
+    --theme-text-primary: #fcf0e4;
+    --theme-text-muted: #c2aa97;
+    --theme-border: rgba(255, 222, 189, 0.14);
+    --theme-danger: #fca5a5;
+    --pet-action: #ffab83;
+    --pet-action-hover: #ffbc9b;
+    --pet-on-action: #351707;
+    --pet-glow: #784528;
+    --pet-dusk: #422920;
+    --pet-window: #432e22;
+    --pet-art-line: #cc8c62;
+    --pet-shadow: #0006;
+  }
+}
+
+.pet-install__container {
+  width: min(1080px, calc(100% - var(--pet-inset) * 2));
+  margin-inline: auto;
+}
+
+.pet-install__header { border-bottom: 1px solid var(--theme-border); }
+
+.pet-install__nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 78px;
+}
+
+.pet-install__brand {
+  display: flex;
+  align-items: center;
+  width: 138px;
+  min-height: 44px;
+  overflow: hidden;
+}
+
+.pet-install__brand img { display: block; width: 185px; height: auto; }
+
+.pet-install__home {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  color: var(--theme-text-muted);
+  font-size: 13px;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.pet-install__home:hover { text-decoration: underline; }
+
+.pet-install__hero {
+  display: grid;
+  flex: 1;
+  align-content: center;
+  align-items: center;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: clamp(28px, 5vw, 64px);
+  padding-block: clamp(42px, 8vh, 88px);
+}
+
+.pet-install__title {
+  margin: 0;
+  font-size: clamp(34px, 5.4vw, 56px);
+  font-weight: 650;
+  letter-spacing: -0.045em;
+  line-height: 1.15;
+}
+
+.pet-install__intro { margin: 11px 0 0; color: var(--theme-text-muted); }
+
+.pet-install__platform {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 9px;
+  margin-block: 30px 16px;
+  font-size: 14px;
+}
+
+.pet-install__windows {
+  width: 6px;
+  height: 6px;
+  margin: 0 8px 8px 0;
+  background: currentColor;
+  color: var(--theme-text-muted);
+  box-shadow: 8px 0, 0 8px, 8px 8px;
+}
+
+.pet-install__format {
+  padding-inline-start: 9px;
+  border-inline-start: 1px solid var(--theme-border);
+  color: var(--theme-text-muted);
+}
+
+.pet-install__action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  gap: 9px;
+  min-height: 46px;
+  padding: 0 24px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  background: var(--pet-action);
+  color: var(--pet-on-action);
+  cursor: pointer;
+  font: inherit;
+  font-size: 15px;
+  text-decoration: none;
+}
+
+.pet-install__action:hover:not(:disabled) { background: var(--pet-action-hover); }
+.pet-install__action:active:not(:disabled) { transform: translateY(1px); }
+
+.pet-install__action:disabled {
+  border-color: var(--theme-border);
+  background: var(--theme-bg-muted);
+  color: var(--theme-text-muted);
+  cursor: default;
+}
+
+.pet-install__action:focus-visible,
+.pet-install__home:focus-visible,
+.pet-install__brand:focus-visible { outline: 2px solid var(--pet-action); outline-offset: 4px; }
+
+.pet-install__status {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  margin: 12px 0 0;
+  color: var(--theme-text-muted);
+  font-size: 13px;
+}
+
+.pet-install__status--error { color: var(--theme-danger); }
+
+.pet-install__art {
+  position: relative;
+  display: grid;
+  place-items: center;
+  isolation: isolate;
+  min-height: clamp(288px, 36vw, 390px);
+  overflow: hidden;
+  border: 1px solid var(--theme-border);
+  border-radius: 28px;
+  background: radial-gradient(ellipse at 50% 37%, var(--pet-glow), var(--pet-dusk));
+}
+
+.pet-install__art::before {
+  position: absolute;
+  inset: 0;
+  content: "";
+  opacity: 0.3;
+  background: radial-gradient(circle, var(--pet-art-line) 0.75px, transparent 1px) 0 0 / 12px 12px;
+  mask-image: radial-gradient(ellipse at center, transparent 15%, #000 95%);
+}
+
+.pet-install__art::after {
+  position: absolute;
+  z-index: -1;
+  bottom: 16%;
+  width: 38%;
+  height: 10%;
+  border-radius: 50%;
+  background: var(--pet-shadow);
+  filter: blur(6px);
+  content: "";
+}
+
+.pet-install__window {
+  position: absolute;
+  z-index: -1;
+  inset: 17% 15% 20%;
+  overflow: hidden;
+  border: 1px solid var(--theme-border);
+  border-radius: 16px;
+  background: var(--pet-window);
+  box-shadow: 0 16px 30px var(--pet-shadow);
+  opacity: 0.78;
+  transform: rotate(-7deg);
+}
+
+.pet-install__window::before {
+  position: absolute;
+  inset: 24px 0 auto;
+  border-top: 1px solid var(--theme-border);
+  content: "";
+}
+
+.pet-install__window::after {
+  position: absolute;
+  inset: 10px auto auto 12px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--pet-art-line);
+  color: var(--pet-art-line);
+  box-shadow: 9px 0, 18px 0;
+  content: "";
+}
+
+.pet-install__tiger { width: clamp(158px, 32vw, 250px); height: auto; }
+
+.pet-install__spark {
+  position: absolute;
+  inset: 23% 20% auto auto;
+  color: var(--pet-art-line);
+  font-size: 22px;
+}
+
+.pet-install__footer {
+  padding-block: 16px;
+  border-top: 1px solid var(--theme-border);
+  color: var(--theme-text-muted);
+  font-size: 13px;
+}
+
+.pet-install__footer p { margin-block: 0; }
+.pet-install__footer span { margin-inline-end: 4px; }
+
+@media (max-width: 639px) {
+  .pet-install__nav { min-height: 64px; }
+  .pet-install__hero { align-content: start; grid-template-columns: 1fr; gap: 24px; padding-block: 28px; }
+  .pet-install__platform { margin-top: 22px; }
+  .pet-install__action { width: 100%; }
+  .pet-install__art { min-height: 177px; }
+  .pet-install__tiger { width: 145px; }
+  .pet-install__window { inset-inline: 24%; }
+}

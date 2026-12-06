@@ -1,0 +1,442 @@
+const Router = require('@koa/router')
+const Messages = require('../../models/petChatMessage')
+const User = require('../../models/user')
+const { requireAdminPermission } = require('../../middleware/requirePermission')
+const { assertProductAccess, getSessionUser } = require('../../services/petAccountService')
+const friends = require('../../services/petFriendService')
+const groups = require('../../services/petGroupService')
+const rateLimit = require('../../services/petChatRateLimit')
+const quickReminders = require('../../services/petQuickReminderService')
+const push = require('../../services/petChatPushService')
+const { HttpError, Response } = require('../../utils/response')
+
+const router = new Router()
+const PAGE_SIZE = 30
+const CHAT_ACTION_WINDOW_MS = 120_000
+const OBJECT_ID = /^[a-f0-9]{24}$/i
+const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
+const PRESETS = {
+  water: '喝水',
+  stretch: '起来动一动',
+  'look-away': '休息一下眼睛',
+  lunch: '去吃饭',
+  'end-of-day': '下班啦',
+}
+
+// 旧消息继续使用线程内的固定槽位；桌宠端则按当前账号映射成自己/对方。
+const publicSlot = (scope, slot) => scope.surface === 'admin' ? slot : slot === scope.sender ? 'pet' : 'admin'
+const toView = (message, scope) => ({
+  id: String(message._id),
+  sender: publicSlot(scope, message.sender),
+  senderId: String(scope.relationship.memberIds[message.sender === 'admin' ? 0 : 1]),
+  senderName: message.senderName,
+  // 旧桌宠和后台按普通文本显示敲敲，新桌宠读取 interaction 播放专属动作。
+  kind: message.kind === 'knock' ? 'text' : message.kind,
+  text: message.kind === 'knock' ? '敲敲你' : message.text,
+  ...(message.kind === 'knock' && scope.surface === 'pet' ? { interaction: 'knock' } : {}),
+  ...(scope.surface === 'pet' && ['visit', 'photo'].includes(message.social?.type) ? { social: message.social.type } : {}),
+  ...(message.confirmedAt ? { confirmedAt: message.confirmedAt } : {}),
+  preset: message.preset,
+  createdAt: message.createdAt,
+  ...(scope.surface === 'pet' ? { conversationId: scope.thread } : {}),
+  ...(message.reminderId ? { reminderId: message.reminderId, reminderAction: message.reminderAction } : {}),
+})
+
+async function petUser(ctx, next) {
+  ctx.set('Cache-Control', 'private, no-store')
+  ctx.vary('Authorization')
+  ctx.state.petUser = await getSessionUser(ctx.get('Authorization'))
+  await next()
+}
+
+const chatScope = (surface, user, relationship) => ({
+  thread: relationship.conversationId,
+  relationship,
+  sender: String(relationship.memberIds[0]) === String(user._id) ? 'admin' : 'pet',
+  user,
+  surface,
+})
+
+function scopeFor(surface) {
+  return async (ctx, next) => {
+    ctx.set('Cache-Control', 'private, no-store')
+    ctx.vary('Authorization')
+    const user = surface === 'admin' ? ctx.state.user : ctx.state.petUser
+    const conversationId = surface === 'pet' ? (ctx.method === 'GET' ? ctx.query.conversationId : ctx.request.body?.conversationId) : undefined
+    if (surface === 'pet' && groups.isGroupId(conversationId)) {
+      ctx.state.group = await groups.groupFor(user._id, conversationId.slice(groups.PREFIX.length))
+      return next()
+    }
+    const relationship = await friends.getConversation(user._id, conversationId)
+    if (!relationship) throw new HttpError('会话不存在或当前账号没有权限', conversationId === undefined ? 403 : 404)
+    ctx.state.chat = chatScope(surface, user, relationship)
+    if (surface === 'admin' && ctx.state.chat.sender !== 'admin') throw new HttpError('当前账号未绑定这条私聊', 403)
+    await next()
+  }
+}
+
+async function history(ctx) {
+  const { before } = ctx.query
+  if (before !== undefined && (typeof before !== 'string' || !OBJECT_ID.test(before))) throw new HttpError('消息位置无效', 400)
+  if (ctx.state.group) {
+    ctx.body = Response.success(await groups.history(ctx.state.petUser._id, ctx.state.group, before))
+    return
+  }
+  const scope = ctx.state.chat
+  const { thread, relationship } = scope
+  const query = before ? { thread, _id: { $lt: before } } : { thread }
+  // 首屏返回双方当前资料，旧消息也能显示当前昵称和头像。
+  const [rows, users] = await Promise.all([
+    Messages.find(query).sort({ _id: -1 }).limit(PAGE_SIZE + 1).lean(),
+    before ? [] : User.find({ _id: { $in: relationship.memberIds } }).select('username nickname avatar').lean(),
+  ])
+  const data = { messages: rows.slice(0, PAGE_SIZE).reverse().map((row) => toView(row, scope)), more: rows.length > PAGE_SIZE }
+  if (!before) {
+    const participants = {}
+    for (const [index, userId] of relationship.memberIds.entries()) {
+      const user = users.find((item) => String(item._id) === String(userId))
+      participants[publicSlot(scope, index === 0 ? 'admin' : 'pet')] = {
+        id: String(userId),
+        username: user?.username || '',
+        nickname: user?.nickname || '',
+        avatar: user?.avatar || '',
+      }
+    }
+    data.participants = participants
+  }
+  ctx.body = Response.success(data)
+}
+
+const incomingFor = ({ thread, sender }) => ({ thread, sender: sender === 'admin' ? 'pet' : 'admin' })
+
+async function poll(ctx) {
+  if (ctx.state.group) throw new HttpError('群聊请使用统一消息轮询', 400)
+  const scope = ctx.state.chat
+  const incoming = incomingFor(scope)
+  const actionCutoff = Date.now()
+  // 快捷提醒和爱心动作按设备去重，不依赖共享的送达或已读状态。
+  const recentActions = (kind) => scope.surface === 'pet' && friends.canSend(scope.relationship) ? Messages.find({
+    ...incoming, kind,
+    createdAt: { $gte: new Date(actionCutoff - CHAT_ACTION_WINDOW_MS), $lte: new Date(actionCutoff) },
+  }).sort({ createdAt: -1, _id: -1 }).limit(PAGE_SIZE).lean() : null
+  const canInteract = scope.surface === 'pet' && friends.canSend(scope.relationship)
+  const [rows, unread, reminders, hearts, knocks, confirmations] = await Promise.all([
+    Messages.find({ ...incoming, receivedAt: null }).sort({ _id: 1 }).limit(PAGE_SIZE + 1).lean(),
+    Messages.exists({ ...incoming, readAt: null }),
+    recentActions('reminder'),
+    recentActions('heart'),
+    recentActions('knock'),
+    canInteract ? recentConfirmations([scope.thread], actionCutoff) : [],
+  ])
+  ctx.body = Response.success({
+    messages: rows.slice(0, PAGE_SIZE).map((row) => toView(row, scope)),
+    ...(reminders ? { recentReminders: reminders.reverse().map((row) => toView(row, scope)) } : {}),
+    ...(hearts ? { recentHearts: hearts.reverse().map((row) => toView(row, scope)) } : {}),
+    ...(canInteract ? {
+      recentKnocks: knocks.reverse().map((row) => toView(row, scope)),
+      recentConfirmations: confirmations.map((row) => toView(row, scope)),
+    } : {}),
+    more: rows.length > PAGE_SIZE,
+    unread: Boolean(unread),
+    // 新消息可能在查询期间写入，客户端以生成响应时的时间判断动作时效。
+    serverTime: Date.now(),
+  })
+}
+
+// 回执更新原提醒，不占用新消息序列，也不影响送达、已读或未读。
+function recentConfirmations(threads, now) {
+  if (!threads.length) return []
+  return Messages.find({
+    thread: { $in: threads }, kind: 'reminder',
+    confirmedAt: { $gte: new Date(now - CHAT_ACTION_WINDOW_MS), $lte: new Date(now) },
+  }).sort({ confirmedAt: -1, _id: -1 }).limit(PAGE_SIZE).lean()
+}
+
+async function pollAll(ctx, next) {
+  if (ctx.query.all !== '1') return next()
+  const user = ctx.state.petUser
+  let sync
+  if (ctx.query.sync === '1' && push.isEnabled()) {
+    const raw = ctx.query.after
+    if (raw !== undefined && (typeof raw !== 'string' || !/^\d{1,16}$/.test(raw) || !Number.isSafeInteger(Number(raw)))) {
+      throw new HttpError('同步位置无效', 400)
+    }
+    sync = await push.page(user._id, raw === undefined ? undefined : Number(raw))
+  }
+  const pairs = await friends.listPairs(user._id)
+  const scopes = new Map(pairs.filter((pair) => pair.everAccepted)
+    .map((pair) => [pair.conversationId, chatScope('pet', user, pair)]))
+  const incoming = [...scopes.values()].map(incomingFor)
+  const actionable = [...scopes.values()].filter((scope) => friends.canSend(scope.relationship)).map(incomingFor)
+  const actionCutoff = Date.now()
+  const recentActions = (kind) => actionable.length ? Messages.find({
+    $or: actionable, kind, createdAt: { $gte: new Date(actionCutoff - CHAT_ACTION_WINDOW_MS), $lte: new Date(actionCutoff) },
+  }).sort({ createdAt: -1, _id: -1 }).limit(PAGE_SIZE).lean() : []
+  const syncIds = (kind) => [...new Set((sync?.events ?? []).filter((item) => item.kind === kind).map((item) => item.ref))]
+  const newDirectIds = new Set(syncIds('direct'))
+  const receiptIds = new Set(syncIds('receipt'))
+  const directIds = [...new Set([...newDirectIds, ...receiptIds])]
+  const groupIds = ctx.query.groups === '1' ? syncIds('group') : []
+  const [rows, unreadThreads, reminders, hearts, knocks, confirmations, groupPoll, syncDirect, syncGroups] = await Promise.all([
+    incoming.length ? Messages.find({ $or: incoming, receivedAt: null }).sort({ _id: 1 }).limit(PAGE_SIZE + 1).lean() : [],
+    incoming.length ? Messages.aggregate([{ $match: { $or: incoming, readAt: null } }, { $group: { _id: '$thread', count: { $sum: 1 } } }]) : [],
+    recentActions('reminder'),
+    recentActions('heart'),
+    recentActions('knock'),
+    recentConfirmations(actionable.map((scope) => scope.thread), actionCutoff),
+    ctx.query.groups === '1' ? groups.poll(user._id) : null,
+    directIds.length && scopes.size ? Messages.find({
+      _id: { $in: directIds }, thread: { $in: [...scopes.keys()] },
+    }).lean() : [],
+    groups.syncMessages(user._id, groupIds),
+  ])
+  const unread = new Map(unreadThreads.map((row) => [row._id, row.count]))
+  const view = (row) => toView(row, scopes.get(row.thread))
+  const changedReceipts = new Map(confirmations.map((row) => [String(row._id), row]))
+  for (const row of syncDirect) if (receiptIds.has(String(row._id)) && row.confirmedAt) changedReceipts.set(String(row._id), row)
+  ctx.body = Response.success({
+    messages: [...rows.slice(0, PAGE_SIZE).map(view), ...(groupPoll?.messages || [])],
+    recentReminders: reminders.reverse().map(view),
+    recentHearts: hearts.reverse().map(view),
+    recentKnocks: knocks.reverse().map(view),
+    recentConfirmations: [...changedReceipts.values()].map(view),
+    ...(groupPoll ? { mentionsVersion: 1 } : {}),
+    ...(sync ? {
+      sync: { cursor: sync.cursor, reset: sync.reset, more: sync.more,
+        directory: sync.events.some((event) => event.kind === 'directory'),
+        social: sync.events.some((event) => event.kind === 'social'),
+        messages: [...syncDirect.filter((row) => newDirectIds.has(String(row._id))).map((row) => {
+          const message = view(row)
+          // 作者自己的另一条通道先到时，可对上本地发送中卡片。对方不需要发送标识。
+          return message.sender === 'pet' ? { ...message, clientId: row.clientId } : message
+        }), ...syncGroups] },
+    } : {}),
+    conversations: [
+      ...[...scopes.keys()].map((conversationId) => ({ conversationId, unread: unread.has(conversationId), unreadCount: unread.get(conversationId) || 0 })),
+      ...(groupPoll?.conversations || []),
+    ],
+    incomingRequests: pairs.filter((pair) => pair.requestStatus === 'pending' &&
+      String(pair.requestedBy) !== String(user._id) && !pair.blockedBy.length).map((pair) => String(pair.requestId)),
+    more: rows.length > PAGE_SIZE || Boolean(groupPoll?.more),
+    unread: unread.size > 0 || Boolean(groupPoll?.conversations.some((conversation) => conversation.unread)),
+    serverTime: Date.now(),
+  })
+}
+
+async function acknowledge(ctx) {
+  const { received = [], readThrough } = ctx.request.body || {}
+  if (!Array.isArray(received) || received.length > PAGE_SIZE || received.some((id) => typeof id !== 'string' || !OBJECT_ID.test(id)) ||
+    (readThrough !== undefined && (typeof readThrough !== 'string' || !OBJECT_ID.test(readThrough)))) {
+    throw new HttpError('消息位置无效', 400)
+  }
+  if (ctx.state.group) {
+    const read = await groups.acknowledge(ctx.state.petUser._id, ctx.state.group, { received, readThrough, includeMentions: ctx.request.body?.includeMentions === true })
+    if (readThrough && ctx.request.body?.syncRead === true) await push.publish([ctx.state.petUser._id], 'dirty', readThrough)
+    ctx.body = Response.success(read)
+    return
+  }
+  const incoming = incomingFor(ctx.state.chat)
+  const now = new Date()
+  if (readThrough && !await Messages.exists({ ...incoming, _id: readThrough })) throw new HttpError('消息不存在', 404)
+  await Promise.all([
+    received.length && Messages.updateMany({ ...incoming, _id: { $in: received }, receivedAt: null }, { $set: { receivedAt: now } }),
+    readThrough && Messages.updateMany({ ...incoming, _id: { $lte: readThrough }, readAt: null }, { $set: { readAt: now } }),
+  ])
+  if (readThrough && ctx.request.body?.syncRead === true) await push.publish([ctx.state.chat.user._id], 'dirty', readThrough)
+  if (ctx.state.chat.surface === 'pet' && ctx.request.body?.conversationId !== undefined) {
+    const unreadCount = await Messages.countDocuments({ ...incoming, readAt: null })
+    ctx.body = Response.success({ unread: unreadCount > 0, unreadCount })
+    return
+  }
+  ctx.body = Response.success({ unread: Boolean(await Messages.exists({ ...incoming, readAt: null })) })
+}
+
+async function send(ctx) {
+  const { clientId, kind, text, preset, reminderId, reminderRole, mentionIds } = ctx.request.body || {}
+  if (typeof clientId !== 'string' || !UUID.test(clientId)) throw new HttpError('发送标识无效', 400)
+  const roleReminder = kind === 'reminder' && reminderRole !== undefined && quickReminders.isRoleReminder(reminderId)
+  if (reminderRole !== undefined && !roleReminder) throw new HttpError('角色提醒无效', 400)
+  if (ctx.state.group) {
+    if (roleReminder) throw new HttpError('角色提醒仅支持好友私聊', 400)
+    if (kind === 'knock') throw new HttpError('敲敲仅支持好友私聊', 400)
+    ctx.body = Response.success(await groups.send(ctx.state.petUser, ctx.state.group, { clientId, kind, text, preset, reminderId, mentionIds }))
+    return
+  }
+  const { thread, sender, user, relationship, surface } = ctx.state.chat
+  if (mentionIds !== undefined) throw new HttpError('@ 成员仅支持群聊', 400)
+  if (!friends.canSend(relationship)) throw new HttpError('当前好友关系不可发送消息', 403)
+  const identity = { thread, sender, clientId }
+  const content = typeof text === 'string' ? text.trim() : ''
+  const personalReminder = kind === 'reminder' && reminderId === undefined && preset === undefined
+  if (roleReminder) {
+    if (surface !== 'pet' || ctx.request.body?.conversationId !== thread || preset !== undefined ||
+        typeof reminderRole !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(reminderRole) ||
+        !content || content.length > 100 || /[\u0000-\u001f\u007f]/.test(content)) throw new HttpError('角色提醒无效', 400)
+  } else if (personalReminder) {
+    // 只传这一次实际发送的正文，个人模板标题、排序和启停都留在设备上。
+    if (surface !== 'pet' || ctx.request.body?.conversationId !== thread || !content || content.length > 100) {
+      throw new HttpError('个人提醒仅支持好友私聊，正文需为 1 到 100 个字符', 400)
+    }
+  } else if (kind === 'text') {
+    if (!content || content.length > 500) throw new HttpError('消息需要填写 1 到 500 个字符', 400)
+  } else if (kind === 'knock') {
+    if (surface !== 'pet' || ctx.request.body?.conversationId !== thread ||
+        text !== undefined || preset !== undefined || reminderId !== undefined) throw new HttpError('敲敲仅支持好友私聊', 400)
+  } else if (kind === 'reminder' && reminderId !== undefined) {
+    if (preset !== undefined || typeof reminderId !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(reminderId)) throw new HttpError('提醒标识无效', 400)
+  } else if (kind !== 'heart' && !(kind === 'reminder' && typeof preset === 'string' && Object.hasOwn(PRESETS, preset))) {
+    throw new HttpError('不支持这种消息', 400)
+  }
+  const existing = await Messages.findOne(identity).lean()
+  const reminderRef = kind === 'reminder' ? reminderId : undefined
+  if (existing) {
+    if (existing.kind !== kind || ((kind === 'text' || personalReminder || roleReminder) && existing.text !== content) ||
+      (roleReminder && existing.reminderAction?.roleKey !== reminderRole) ||
+      (kind === 'reminder' && (existing.reminderId !== reminderRef || existing.preset !== preset))) {
+      throw new HttpError('发送标识已经用于另一条消息', 409)
+    }
+    ctx.body = Response.success(toView(existing, ctx.state.chat))
+    return
+  }
+  const recipientId = friends.otherMember(relationship, user._id)
+  if (surface === 'pet') {
+    const recipient = await User.findById(recipientId).select('status roleIds').lean()
+    await assertProductAccess(recipient)
+  }
+  const reminder = roleReminder ? await quickReminders.resolveRoleReminder(recipientId, reminderRole, reminderRef, content)
+    : reminderRef ? await quickReminders.resolveOfficialReminder({ reminderId: reminderRef, recipientId: String(recipientId) }) : null
+  if (roleReminder && !reminder) throw new HttpError('提醒选项已更新，请刷新后再试', 409)
+  if (reminderRef && !reminder) throw new HttpError('提醒未发布或不可用', 404)
+  // 回查发送权限，避免在读取配置或校验收件人时已移除/拉黑仍可提交。
+  if (!friends.canSend(await friends.getConversation(user._id, thread) || {})) throw new HttpError('当前好友关系不可发送消息', 403)
+  await rateLimit.reserve({ senderId: String(user._id), recipientId: String(recipientId), conversationId: thread, clientId, kind })
+  const senderName = user.nickname || user.username || '桌宠'
+  const entry = {
+    ...identity, senderName, kind, createdAt: new Date(),
+    ...(kind === 'text' ? { text: content } : {}),
+    ...(reminder ? { reminderId: reminderRef, text: reminder.text, ...(reminder.action ? { reminderAction: reminder.action } : {}) }
+      : personalReminder ? { text: content } : kind === 'reminder' ? { preset, text: PRESETS[preset] } : {}),
+  }
+  let message
+  try {
+    message = await Messages.findOneAndUpdate(identity, { $setOnInsert: entry }, { new: true, upsert: true }).lean()
+  } catch (error) {
+    if (error.code !== 11000) throw error
+    message = await Messages.findOne(identity).lean()
+    if (!message) throw error
+  }
+  if (message.kind !== entry.kind || message.preset !== entry.preset || message.reminderId !== entry.reminderId ||
+      ((kind === 'text' || personalReminder || roleReminder) && message.text !== entry.text) ||
+      (roleReminder && message.reminderAction?.roleKey !== reminderRole)) {
+    throw new HttpError('发送标识已经用于另一条消息', 409)
+  }
+  await push.publish(relationship.memberIds, 'direct', message._id)
+  ctx.body = Response.success(toView(message, ctx.state.chat))
+}
+
+async function confirmReminder(ctx) {
+  const { id, conversationId } = ctx.request.body || {}
+  if (typeof id !== 'string' || !OBJECT_ID.test(id) || typeof conversationId !== 'string' || ctx.state.group) {
+    throw new HttpError('只能确认好友私聊提醒', 400)
+  }
+  const scope = ctx.state.chat
+  if (conversationId !== scope.thread || !friends.canSend(scope.relationship)) throw new HttpError('当前好友关系不可确认提醒', 403)
+  const peer = await User.findById(friends.otherMember(scope.relationship, scope.user._id)).select('status roleIds').lean()
+  await assertProductAccess(peer)
+  if (!friends.canSend(await friends.getConversation(scope.user._id, scope.thread) || {})) throw new HttpError('当前好友关系不可确认提醒', 403)
+  const match = { ...incomingFor(scope), _id: id, kind: 'reminder' }
+  // 只允许收件人确认。用原提醒上的条件更新保证多端和网络重试只记录一次。
+  const changed = await Messages.findOneAndUpdate({ ...match, confirmedAt: null },
+    { $currentDate: { confirmedAt: true } }, { new: true }).lean()
+  const confirmed = changed || await Messages.findOne(match).lean()
+  if (!confirmed?.confirmedAt) throw new HttpError('没有找到可确认的提醒', 404)
+  if (changed) await push.publish(scope.relationship.memberIds, 'receipt', confirmed._id)
+  ctx.body = Response.success(toView(confirmed, scope))
+}
+
+for (const [side, prefix] of [['admin', '/api/admin/pet-chat'], ['pet', '/api/pets/chat']]) {
+  const guards = side === 'admin' ? [requireAdminPermission('admin.pet-chat.read'), scopeFor(side)] : [petUser, scopeFor(side)]
+  router.get(prefix + '/messages', ...guards, history)
+  router.post(prefix + '/messages', ...guards, async (ctx) => {
+    try {
+      await send(ctx)
+    } catch (error) {
+      if (error.details?.code === rateLimit.RATE_LIMIT_CODE) ctx.set('Retry-After', String(error.details.retryAfterSeconds))
+      throw error
+    }
+  })
+  if (side === 'admin') router.get(prefix + '/poll', ...guards, poll)
+  else router.get(prefix + '/poll', petUser, pollAll, scopeFor(side), poll)
+  router.post(prefix + '/ack', ...guards, acknowledge)
+  if (side === 'pet') router.post(prefix + '/reminder-confirmation', ...guards, confirmReminder)
+}
+
+const friendPrefix = '/api/pets/friends'
+router.get(friendPrefix, petUser, async (ctx) => {
+  const userId = ctx.state.petUser._id
+  const directory = friends.list(userId)
+  const [list, groupList, groupInvitations] = await Promise.all([
+    directory,
+    ctx.query.groups === '1' ? groups.list(userId, directory) : null,
+    ctx.query.groups === '1' ? groups.listInvitations(userId, directory) : null,
+  ])
+  ctx.body = Response.success({ ...list, interactions: true, friendProfiles: true, personalReminderVersion: 1, roleReminderVersion: 2,
+    ...(push.isEnabled() ? { pushVersion: 1 } : {}),
+    ...(groupList ? { groups: groupList, groupInvitations, mentionsVersion: 1 } : {}) })
+})
+router.get(friendPrefix + '/profile', petUser, async (ctx) => {
+  const userId = ctx.state.petUser._id
+  const peerId = typeof ctx.query.userId === 'string' ? ctx.query.userId.toLowerCase() : ''
+  const group = ctx.query.conversationId === undefined ? null : await groups.sharedGroup(userId, peerId, ctx.query.conversationId)
+  ctx.body = Response.success(await friends.profile(userId, peerId, group))
+})
+router.post(friendPrefix + '/lookup', petUser, async (ctx) => {
+  const peer = await friends.lookup(ctx.state.petUser._id, ctx.request.body?.code)
+  ctx.body = Response.success({ peer: friends.publicUser(peer) })
+})
+router.post(friendPrefix + '/requests', petUser, async (ctx) => {
+  const userId = ctx.state.petUser._id
+  const body = ctx.request.body && typeof ctx.request.body === 'object' ? ctx.request.body : {}
+  let peerId
+  if ('peerId' in body || 'conversationId' in body) {
+    peerId = typeof body.peerId === 'string' ? body.peerId.toLowerCase() : ''
+    const group = await groups.sharedGroup(userId, peerId, body.conversationId)
+    const profile = await friends.profile(userId, peerId, group)
+    if (profile.friendStatus === 'self') throw new HttpError('不能添加自己为好友', 400)
+  } else {
+    peerId = (await friends.lookup(userId, body.code))._id
+  }
+  const result = await friends.requestPeer(userId, peerId)
+  if (result.id) await push.publish([userId, peerId], 'directory', result.id)
+  ctx.body = Response.success(result)
+})
+router.post(friendPrefix + '/requests/:id/respond', petUser, async (ctx) => {
+  const userId = ctx.state.petUser._id
+  const { peerId, ...result } = await friends.respond(userId, ctx.params.id, ctx.request.body?.action)
+  await push.publish([userId, peerId], 'directory', result.id)
+  ctx.body = Response.success(result)
+})
+for (const action of ['remove', 'block', 'unblock']) {
+  router.post(friendPrefix + '/:id/' + action, petUser, async (ctx) => {
+    const userId = ctx.state.petUser._id
+    const result = await friends.changeFriendship(userId, ctx.params.id, action)
+    await push.publish([userId, result.peer.id], 'directory', result.peer.id)
+    ctx.body = Response.success(result)
+  })
+}
+
+const groupPrefix = '/api/pets/chat/groups'
+router.post(groupPrefix, petUser, async (ctx) => {
+  ctx.body = Response.success(await groups.create(ctx.state.petUser._id, ctx.request.body))
+})
+router.post(groupPrefix + '/:id/members', petUser, async (ctx) => {
+  ctx.body = Response.success(await groups.invite(ctx.state.petUser._id, ctx.params.id, ctx.request.body?.memberIds))
+})
+router.post('/api/pets/chat/group-invitations/:id/respond', petUser, async (ctx) => {
+  ctx.body = Response.success(await groups.respondInvitation(ctx.state.petUser._id, ctx.params.id, ctx.request.body?.action))
+})
+router.post(groupPrefix + '/:id/leave', petUser, async (ctx) => {
+  ctx.body = Response.success(await groups.leave(ctx.state.petUser._id, ctx.params.id))
+})
+
+module.exports = router

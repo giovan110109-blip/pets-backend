@@ -1,0 +1,76 @@
+services:
+  backend:
+    image: giovan-pets-backend:action-visibility-v4
+    pull_policy: never
+    container_name: pets-backend-canary
+    command: ["node", "-r", "dotenv/config", "src/index.js"]
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      DOTENV_CONFIG_PATH: /run/pets/backend.env
+      LOG_DIR: /tmp/pets-logs
+      PETS_CANARY_BIND_ALIAS: pets-backend-internal
+      PETS_ACTION_VISIBILITY_ENABLED: "${PETS_ACTION_VISIBILITY_ENABLED:-0}"
+      PETS_AUTHORITY_ORIGIN: http://pets-gateway-internal:19001
+      PETS_PRODUCT_AUTHORITY_ORIGIN: http://pets-gateway-internal:19002
+    volumes:
+      - "${PETS_CANARY_RUNTIME_DIR}/backend.env:/run/pets/backend.env:ro"
+      - "${PETS_CANARY_UPLOADS_DIR}:/data/uploads:rw"
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=96m
+    networks:
+      legacy: {}
+      pets_private:
+        aliases: [pets-backend-internal]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://pets-backend-internal:18999/readyz').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 12s
+  gateway:
+    image: giovan-pets-backend:gateway-network-v2
+    pull_policy: never
+    container_name: pets-backend-canary-gateway
+    command: ["node", "deploy/canary-gateway.cjs"]
+    depends_on:
+      backend: { condition: service_healthy }
+    networks:
+      legacy: {}
+      pets_private:
+        aliases: [pets-gateway-internal]
+    ports:
+      - "127.0.0.1:40003:9000"
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      PETS_LEGACY_ORIGIN: http://homepage-server:8998
+      PETS_CANARY_BIND_ALIAS: pets-gateway-internal
+      PETS_CANARY_BACKEND_HOST: pets-backend-internal
+      PETS_PUBLIC_ASSET_PATH: "${PETS_CANARY_PUBLIC_PATH:-/uploads/files}"
+    volumes:
+      - type: bind
+        source: "${PETS_AUTHORITY_SHARED_SECRET_FILE:-${HOME}/.config/pets-authority/product-read.token}"
+        target: /run/canary/product-read.token
+        read_only: true
+        bind:
+          create_host_path: false
+      - "${PETS_CANARY_RUNTIME_DIR}/product-gateway.token:/run/canary/product-gateway.token:ro"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:9000/readyz').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 12s
+networks:
+  pets_private:
+    internal: true
+  legacy:
+    external: true
+    name: homepage_homepage-network

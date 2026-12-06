@@ -1,0 +1,10 @@
+.git
+node_modules
+.env
+.env.*
+*.log
+coverage
+test
+logs
+.pet-releases
+uploads

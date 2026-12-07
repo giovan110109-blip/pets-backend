@@ -27,6 +27,7 @@ function mountBusiness(app, { releases = false } = {}) {
     }
     if (releases && releaseService.isPetInstallPost(ctx)) return parseForm(ctx, next)
     if (releases && releaseService.isPetReleaseUpload(ctx)) return next()
+    if (ctx.method === 'POST' && /^\/api\/pets\/social\/visit\/?$/.test(ctx.path)) return next()
     if (!scopes.desktopPublicAsset(ctx) && ['POST', 'PUT', 'PATCH'].includes(ctx.method)) return json(ctx, next)
     return next()
   })

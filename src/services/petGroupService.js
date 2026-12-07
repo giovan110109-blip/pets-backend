@@ -27,7 +27,7 @@ const visibility = (group, userId) => {
 }
 
 const messageView = (row, userId) => ({
-  id: String(row._id), conversationId: idFor(row.groupId), kind: 'text',
+  id: String(row._id), conversationId: idFor(row.groupId), kind: row.kind === 'reminder' ? 'reminder' : 'text',
   sender: String(row.senderId) === String(userId) ? 'pet' : 'admin',
   senderId: String(row.senderId), senderName: row.senderName,
   text: row.text, seq: row.seq, createdAt: row.createdAt,
@@ -292,8 +292,9 @@ async function allMentionIds(current, senderId) {
   return others.filter(id => !excluded.has(mentionPair(senderId, id))).sort()
 }
 
-async function send(user, group, { clientId, kind, text, preset, reminderId, mentionIds, mentionAll }) {
-  if (kind !== 'text' || preset !== undefined || reminderId !== undefined) throw new HttpError('群聊目前只支持文字消息', 400)
+async function send(user, group, { clientId, kind, text, preset, reminderId, mentionIds, mentionAll }, gameReminder = false) {
+  if (kind !== (gameReminder ? 'reminder' : 'text') || preset !== undefined || reminderId !== undefined ||
+      gameReminder && (mentionIds !== undefined || mentionAll !== undefined)) throw new HttpError('群聊目前只支持文字消息', 400)
   const content = typeof text === 'string' ? text.trim() : ''
   if (!content || content.length > 500) throw new HttpError('消息需要填写 1 到 500 个字符', 400)
   const senderId = String(user._id)
@@ -320,7 +321,7 @@ async function send(user, group, { clientId, kind, text, preset, reminderId, men
       _id: { $in: mentions.map((id) => mentionPair(senderId, id)) }, 'blockedBy.0': { $exists: true },
     })) throw new HttpError('当前关系不可提及该成员', 400)
     if (!await Group.exists(memberScope)) throw new HttpError('群聊不存在或当前账号没有权限', 404)
-    await chatRateLimit.reserve({ senderId: String(user._id), conversationId: idFor(group._id), clientId, kind })
+    if (!gameReminder) await chatRateLimit.reserve({ senderId: String(user._id), conversationId: idFor(group._id), clientId, kind })
     // 与取序号同时确认被提及成员仍在群内，避免使用加锁前的成员名单。
     const sendScope = mentions.length ? { ...memberScope, 'members.userId': { $all: mentions.map((id) => new Types.ObjectId(id)) } } : memberScope
     const current = await Group.findOneAndUpdate(sendScope, { $inc: { lastSeq: 1 } }, { new: true }).select('-invitations').lean()
@@ -333,6 +334,7 @@ async function send(user, group, { clientId, kind, text, preset, reminderId, men
     try {
       message = await Messages.findOneAndUpdate(identity, { $setOnInsert: {
         ...identity, seq: current.lastSeq, text: content,
+        ...(gameReminder ? {kind:'reminder'} : {}),
         ...(all ? { mentionAll: true } : {}),
         ...(recipients.length ? { mentionIds: recipients } : {}),
         senderName: user.nickname || user.username || '桌宠', createdAt: new Date(),
@@ -345,11 +347,11 @@ async function send(user, group, { clientId, kind, text, preset, reminderId, men
     if (message.seq <= filter.seq.$gt) throw new HttpError('发送标识已用于上次加入群聊时的消息', 409)
   }
   const priorMentions = (message.mentionIds || []).map(String).sort()
-  if (message.text !== content || (message.mentionAll === true) !== all ||
+  if (message.text !== content || (message.kind === 'reminder') !== gameReminder || (message.mentionAll === true) !== all ||
       (!all && (priorMentions.length !== mentions.length || mentions.some((id, index) => id !== priorMentions[index])))) {
     throw new HttpError('发送标识已经用于另一条消息', 409)
   }
-  if (audience) await require('./petChatPushService').publish(audience, 'group', message._id)
+  if (audience || gameReminder) await push.publish(audience || group.members.map(member => member.userId), 'group', message._id)
   return messageView(message, user._id)
 }
 
@@ -405,4 +407,4 @@ async function poll(userId) {
   }
 }
 
-module.exports = { PREFIX, isGroupId, list, groupFor, sharedGroup, create, invite, listInvitations, respondInvitation, leave, history, syncMessages, send, acknowledge, poll }
+module.exports = { PREFIX, isGroupId, list, groupFor, sharedGroup, create, invite, listInvitations, respondInvitation, leave, history, syncMessages, send, sendGameReminder: (user,group,args) => send(user,group,args,true), acknowledge, poll }

@@ -3,6 +3,7 @@ const { connection } = require('mongoose')
 const { getSessionUser } = require('../../services/petAccountService')
 const friends = require('../../services/petFriendService')
 const push = require('../../services/petChatPushService')
+const { sendGameReminder } = require('../../services/petGameReminder')
 const Friendship = require('../../models/petFriendship')
 const User = require('../../models/user')
 const { makeStore, pairKey, peerKey } = require('../../services/petGomokuService')
@@ -13,7 +14,7 @@ const store = makeStore(() => connection.db.collection('pet_gomoku_games'), {
 })
 const prefix = '/api/pets/games/gomoku'
 
-function createRouter({ getUser = getSessionUser, friendProfile = friends.profile, gameStore = store } = {}) {
+function createRouter({ getUser = getSessionUser, friendProfile = friends.profile, gameStore = store, notify = null } = {}) {
   const router = new Router({ prefix })
   async function scope(ctx, next) {
     ctx.set('Cache-Control', 'private, no-store')
@@ -24,7 +25,7 @@ function createRouter({ getUser = getSessionUser, friendProfile = friends.profil
     if ((await friendProfile(user._id, peer)).friendStatus !== 'friend') {
       throw new HttpError('只能和当前好友下棋', 404)
     }
-    ctx.state.gomoku = { userId: user._id, peer, input }
+    ctx.state.gomoku = { userId: user._id, user, peer, input }
     await next()
   }
   router.get('/', scope, async ctx => {
@@ -32,12 +33,17 @@ function createRouter({ getUser = getSessionUser, friendProfile = friends.profil
     ctx.body = Response.success({ game: await gameStore.get(userId, peer) })
   })
   router.post('/start', scope, async ctx => {
-    const { userId, peer, input } = ctx.state.gomoku
-    ctx.body = Response.success({ game: await gameStore.start(userId, peer, input.x, input.y) })
+    const { userId, user, peer, input } = ctx.state.gomoku
+    const game = await gameStore.start(userId, peer, input.x, input.y)
+    // A duplicate start only retries delivery of the same reminder, not a new row.
+    if (game?.version === 1 && game.you === 'black' && game.status === 'active') await notify?.(user,{peerId:peer},'gomokuStart',game.id,game.version)
+    ctx.body = Response.success({ game })
   })
   router.post('/move', scope, async ctx => {
-    const { userId, peer, input } = ctx.state.gomoku
-    ctx.body = Response.success({ game: await gameStore.move(userId, peer, input.gameId, input.version, input.x, input.y) })
+    const { userId, user, peer, input } = ctx.state.gomoku
+    const game = await gameStore.move(userId, peer, input.gameId, input.version, input.x, input.y)
+    if (game?.status === 'active') await notify?.(user,{peerId:peer},'gomokuTurn',game.id,game.version)
+    ctx.body = Response.success({ game })
   })
   return router
 }
@@ -57,6 +63,6 @@ async function listGameNotices(userId, knownPairs) {
   return notices.filter(notice => ids.has(notice.peerId))
 }
 
-module.exports = createRouter()
+module.exports = createRouter({notify:sendGameReminder})
 module.exports.createRouter = createRouter
 module.exports.listGameNotices = listGameNotices

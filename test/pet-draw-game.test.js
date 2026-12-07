@@ -108,6 +108,18 @@ test('real Mongo plus HTTP: private and group rounds, duplicate start races, not
   await call('?peerId='+a,b,null,404)
   const round=(await call('/start',a,{groupId,...launch})).game
   assert.equal(round.eligibleCount,2)
+  const groupService=require('../src/services/petGroupService')
+  const groupForBob=await groupService.groupFor(b,String(group._id))
+  const gameHistory=(await groupService.history(b,groupForBob)).messages
+  assert.equal(gameHistory.length,1)
+  assert.equal(gameHistory[0].kind,'reminder')
+  assert.match(gameHistory[0].text,/你画我猜/)
+  assert.ok(!gameHistory[0].text.includes('猫砂盆'))
+  const groupPoll=await groupService.poll(c)
+  assert.ok(groupPoll.messages.some(row=>row.id===gameHistory[0].id&&row.kind==='reminder'))
+  await call('/start',a,{groupId,...launch},409)
+  assert.equal((await groupService.history(b,groupForBob)).messages.length,1)
+  await assert.rejects(groupService.send(b,groupForBob,{kind:'reminder',clientId:randomUUID(),text:'手写群提醒'}),{status:400})
   await call('?groupId='+groupId,d,null,404)
   assert.ok((await draw.listGameNotices(c)).some(n=>n.gameId===round.id&&n.groupId===groupId))
   const active=(await call('/guess',b,{groupId,gameId:round.id,answer:'猫砂盆'})).game

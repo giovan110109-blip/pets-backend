@@ -7,6 +7,7 @@ const schema = new mongoose.Schema({
   clientId: { type: String, required: true },
   seq: { type: Number, required: true },
   text: { type: String, required: true, maxlength: 500 },
+  kind: { type: String, enum: ['reminder'], default: undefined },
   mentionAll: { type: Boolean, default: undefined },
   mentionIds: { type: [mongoose.Schema.Types.ObjectId], default: undefined },
   createdAt: { type: Date, required: true },

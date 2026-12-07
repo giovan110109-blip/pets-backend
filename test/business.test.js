@@ -5,7 +5,7 @@ const { mkdtemp, rm, readFile, writeFile } = require('node:fs/promises')
 const { join } = require('node:path')
 const { tmpdir } = require('node:os')
 const { once } = require('node:events')
-const { randomUUID, createHash } = require('node:crypto')
+const { randomUUID, randomBytes, createHash } = require('node:crypto')
 const mongoose = require('mongoose')
 const sharp = require('sharp')
 const { WebSocket } = require('ws')
@@ -113,10 +113,22 @@ test('migrated features with isolated Mongo, original-authority contract and act
   assert.equal(incomingDraw.gameId,drawing.id)
   assert.equal(incomingDraw.term, undefined)
   assert.equal(incomingDraw.strokes, undefined)
+  const replayStart=await call(gameBase+'gomoku/start',alice,{peerId:String(outsider),x:8,y:8})
+  assert.equal(replayStart.game.id,chess.id)
+  const moves=await call(gameBase+'gomoku/move',eve,{peerId:String(a),gameId:chess.id,version:chess.version,x:8,y:8})
+  assert.equal(moves.game.version,2)
+  const opponentThread = 'pet-friends:' + [String(a),String(outsider)].sort().join(':')
+  const gameMessages = (await call('/api/pets/chat/messages?'+new URLSearchParams({conversationId:opponentThread}),eve)).messages
+  assert.equal(gameMessages.filter(row=>row.kind==='reminder'&&row.text.includes('邀请你下一局五子棋')).length,1)
+  assert.equal(gameMessages.filter(row=>row.kind==='reminder'&&row.text.includes('发了一张你画我猜')).length,1)
+  assert.equal(gameMessages.filter(row=>row.kind==='reminder'&&row.text.includes('五子棋轮到你了')).length,1)
+  assert.ok(!gameMessages.some(row=>row.text.includes('猫砂盆')))
   const answered=await call(gameBase+'draw/guess',eve,{peerId:String(a),gameId:drawing.id,answer:'猫砂盆'})
   assert.equal(answered.game.status,'revealed')
   const nextPoll = await call('/api/pets/chat/poll?all=1&gameNotices=1', eve)
-  assert.deepEqual(nextPoll.gameNotices.map(n=>n.kind),['gomoku'])
+  assert.deepEqual(nextPoll.gameNotices.map(n=>n.kind),[])
+  const senderPoll=await call('/api/pets/chat/poll?all=1&gameNotices=1',alice)
+  assert.ok(senderPoll.gameNotices.some(n=>n.kind==='gomoku'&&n.version===2))
   const direct = await call('/api/pets/chat/messages', alice, { conversationId:'legacy-chat-fixture', kind:'text', clientId:randomUUID(), text:'新服务私聊' })
   assert.ok((await call('/api/pets/chat/messages?conversationId=legacy-chat-fixture', bob)).messages.some(item => item.id === direct.id))
   const directory = await call('/api/pets/friends', alice)
@@ -264,14 +276,25 @@ test('migrated features with isolated Mongo, original-authority contract and act
   assert.equal(visit.roleId, 'chibi-glasses')
   assert.equal(visit.hasVisitArt, undefined)
   await seed.db.collection('petchatratebuckets').deleteOne({ _id: 'quick:' + String(a) + ':' + String(b) })
-  const canvas = Buffer.alloc(768 * 624 * 4)
-  for (let y = 0; y < 624; y++) for (let x = 0; x < 768; x++) {
-    if (x % 192 < 15 || y % 208 < 15) continue
-    const i = (y * 768 + x) * 4
-    canvas[i] = 200; canvas[i + 3] = 255
+  const advertised = await call('/api/pets/social/capabilities', alice)
+  assert.equal(advertised.visitArtMaxBytes, 360000)
+  function rgba(width,height,visible) {
+    const raw = randomBytes(width*height*4)
+    for (let y=0;y<height;y++) for(let x=0;x<width;x++){
+      const index=(y*width+x)*4
+      if (visible(x,y)) raw[index+3]=255
+      else raw.fill(0,index,index+4)
+    }
+    return sharp(raw,{raw:{width,height,channels:4}})
   }
-  const tile = await sharp(canvas, { raw: { width: 768, height: 624, channels: 4 } }).webp({ lossless: true }).toBuffer()
-  const delivery = { conversationId:conv, roleId:'chibi-glasses', visitVersion:3, clientId:randomUUID(), visitArt:'data:image/webp;base64,' + tile.toString('base64') }
+  const tile = await rgba(768,624,(x,y)=>x%192>=15&&x%192<103&&y%208>=15&&y%208<113).webp({lossless:true}).toBuffer()
+  const still = await rgba(192,208,(x,y)=>x>=5&&x<184&&y>=5&&y<197).png().toBuffer()
+  assert.ok(tile.length>180000&&tile.length<=advertised.visitArtMaxBytes)
+  const delivery = { conversationId:conv, roleId:'local-custom', visitVersion:3, clientId:randomUUID(),
+    frame:'data:image/png;base64,'+still.toString('base64'), visitArt:'data:image/webp;base64,'+tile.toString('base64') }
+  assert.ok(Buffer.byteLength(JSON.stringify(delivery))>512*1024,'real visit exceeds ordinary JSON cap')
+  await call('/api/pets/social/visit', null, delivery, 401)
+  await call('/api/pets/social/photo', alice, delivery, 413)
   const animated = await call('/api/pets/social/visit', alice, delivery)
   assert.equal(animated.hasVisitArt, true)
   assert.equal((await call('/api/pets/social/visit', alice, delivery)).id, animated.id, 'retry remains idempotent')

@@ -5,6 +5,7 @@ const { getSessionUser, assertProductAccess } = require('../../services/petAccou
 const friends = require('../../services/petFriendService')
 const groups = require('../../services/petGroupService')
 const push = require('../../services/petChatPushService')
+const { sendGameReminder } = require('../../services/petGameReminder')
 const User = require('../../models/user')
 const Games = require('../../models/petDrawGame')
 const Group = require('../../models/petChatGroup')
@@ -35,7 +36,8 @@ const conflict = message => new HttpError(message,409)
 async function auth(ctx, next) {
   ctx.set('Cache-Control','private, no-store')
   ctx.vary('Authorization')
-  ctx.state.drawUser = String((await getSessionUser(ctx.get('Authorization')))._id)
+  ctx.state.drawActor = await getSessionUser(ctx.get('Authorization'))
+  ctx.state.drawUser = String(ctx.state.drawActor._id)
   await next()
 }
 
@@ -204,7 +206,10 @@ router.get('/',auth,async ctx => {
 router.post('/start',auth,async ctx => {
   const body = ctx.request.body
   const scope = await scopeFor(ctx.state.drawUser,body)
-  ctx.body = Response.success({game:toView(await start(scope,body),scope)})
+  const game = await start(scope,body)
+  const target = scope.groupId ? {groupId:scope.groupId} : {peerId:scope.peerIds.find(id=>id!==scope.userId)}
+  await sendGameReminder(ctx.state.drawActor,target,'draw',game.gameId,game.version)
+  ctx.body = Response.success({game:toView(game,scope)})
 })
 for (const [path,reveal] of [['/guess',false],['/reveal',true]]) router.post(path,auth,async ctx => {
   const body = ctx.request.body

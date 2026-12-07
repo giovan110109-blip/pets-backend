@@ -8,12 +8,19 @@ const { makeStore, lineFor, pairKey } = require('../src/services/petGomokuServic
 const { createRouter } = require('../src/routes/modules/petGomoku')
 
 const a = 'a'.repeat(24), b = 'b'.repeat(24), outsider = 'c'.repeat(24)
-const state = () => {
+const state = (now = () => new Date()) => {
   const rows = new Map(), notifications = []
   const clone = (entry) => entry === undefined ? undefined : structuredClone(entry)
-  const matches = (row, filter) => row && Object.entries(filter).every(([k, v]) =>
-    k === '$or' ? v.some(rule => matches(row, rule)) :
-      (v && Array.isArray(v.$in)) ? v.$in.includes(row[k]) : row[k] === v)
+  const field = (row,key) => key.split('.').reduce((value, part) => value?.[part],row)
+  const matches = (row, filter) => row && Object.entries(filter).every(([k, v]) => {
+    if (k === '$or') return v.some(rule => matches(row,rule))
+    if (k === '$and') return v.every(rule => matches(row,rule))
+    const value = field(row,k)
+    if (v && Array.isArray(v.$in)) return v.$in.includes(value)
+    if (v && '$exists' in Object(v)) return (value !== undefined) === v.$exists
+    if (v && '$gt' in Object(v)) return value > v.$gt
+    return value === v
+  })
   const collection = {
     async findOne(query) { const row = rows.get(query._id); return matches(row, query) ? clone(row) : null },
     async insertOne(row) {
@@ -35,7 +42,7 @@ const state = () => {
       return chain
     },
   }
-  return { store: makeStore(() => collection, { onCommit: (actors, ref) => notifications.push({ actors, ref }) }), collection, rows, notifications }
+  return { store: makeStore(() => collection, { now, onCommit: (actors, ref) => notifications.push({ actors, ref }) }), collection, rows, notifications }
 }
 
 test('Gomoku: horizontal, vertical and both diagonals win; fewer than five never wins', () => {
@@ -153,4 +160,30 @@ test('Gomoku HTTP: require a current friend every read and write, keep the game 
   assert.equal((await request('?peerId=' + a, 'fixtureB')).status, 404)
   assert.equal((await request('/move', 'fixtureB', { peerId: a, gameId: game.id, version: 1, x: 8, y: 8 })).status, 404)
   assert.equal((await store.get(a, b)).version, 1)
+})
+
+test('Gomoku: pending invite can be cancelled or expires; a begun game does neither', async () => {
+  let t=1_800_000_000_000
+  const {store}=state(()=>new Date(t))
+  let game=await store.start(a,b,7,7)
+  assert.equal(game.invite.remainingMs,300_000)
+  assert.equal((await store.get(b,a)).invite.canCancel,false)
+  await assert.rejects(store.cancel(b,a,game.id),{status:403})
+  const first=game.id
+  assert.equal((await store.cancel(a,b,first)).status,'cancelled')
+  assert.equal((await store.cancel(a,b,first)).status,'cancelled')
+  assert.deepEqual(await store.notices(b,[pairKey(a,b)]),[])
+  game=await store.start(a,b,7,7)
+  t+=300_000
+  assert.equal((await store.get(a,b)).status,'expired')
+  await assert.rejects(store.move(b,a,game.id,game.version,8,8),{status:409})
+  assert.deepEqual(await store.notices(b,[pairKey(a,b)]),[])
+  const next=await store.start(a,b,7,7)
+  assert.notEqual(next.id,game.id)
+  await assert.rejects(store.cancel(a,b,first),{status:404})
+  const joined=await store.move(b,a,next.id,next.version,8,7)
+  assert.equal(joined.invite,undefined)
+  t+=300_000
+  assert.equal((await store.get(a,b)).status,'active')
+  await assert.rejects(store.cancel(a,b,next.id),{status:409})
 })

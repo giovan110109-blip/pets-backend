@@ -45,6 +45,10 @@ function createRouter({ getUser = getSessionUser, friendProfile = friends.profil
     if (game?.status === 'active') await notify?.(user,{peerId:peer},'gomokuTurn',game.id,game.version)
     ctx.body = Response.success({ game })
   })
+  router.post('/cancel', scope, async ctx => {
+    const { userId, peer, input } = ctx.state.gomoku
+    ctx.body = Response.success({ game: await gameStore.cancel(userId, peer, input.gameId) })
+  })
   return router
 }
 

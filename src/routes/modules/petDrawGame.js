@@ -11,6 +11,9 @@ const Games = require('../../models/petDrawGame')
 const Group = require('../../models/petChatGroup')
 const Friendship = require('../../models/petFriendship')
 
+const { invitation, notExpired } = require('../../services/petGameInvitation')
+const waiting = game => !game.guesses.length
+
 const router = new Router({ prefix: '/api/pets/games/draw' })
 const oid = /^[a-f0-9]{24}$/i
 const TERMS = Object.freeze([
@@ -91,19 +94,23 @@ function normalizeStrokes(input) {
 const eligibleMembers = (game, scope) => game.eligibleIds.filter(id => scope.members.includes(id))
 const participates = (game,scope) => game.drawerId === scope.userId || game.eligibleIds.includes(scope.userId)
 
-function toView(game, scope, myResult) {
+function toView(game, scope, myResult, now) {
   if (!game || !participates(game,scope)) return null
   const eligible = eligibleMembers(game,scope)
   const mine = game.guesses.filter(g => g.userId === scope.userId).at(-1)
+  const invite = invitation(game, waiting(game), now)
+  const status = invite?.remainingMs === 0 ? 'expired' : game.status
+  const closed = status === 'expired' || status === 'cancelled'
   const view = {
-    id:game.gameId, version:game.version, drawerId:game.drawerId, strokes:game.strokes,
-    status:game.status, isDrawer:game.drawerId === scope.userId,
-    myCanGuess:game.status === 'active' && eligible.includes(scope.userId) && !game.correctBy.includes(scope.userId),
+    id:game.gameId, version:game.version, drawerId:game.drawerId, strokes:closed ? [] : game.strokes,
+    status, isDrawer:game.drawerId === scope.userId,
+    myCanGuess:status === 'active' && eligible.includes(scope.userId) && !game.correctBy.includes(scope.userId),
     correctCount:eligible.filter(id => game.correctBy.includes(id)).length,
     eligibleCount:eligible.length, updatedAt:game.updatedAt,
+    ...(invite && !closed ? { invite:{ ...invite, canCancel:game.drawerId === scope.userId } } : {}),
   }
   if (myResult || mine) view.myResult = myResult || (mine.correct ? 'correct' : 'wrong')
-  if (game.drawerId === scope.userId || game.status === 'revealed') view.term = termById.get(game.termId)?.label
+  if (!closed && (game.drawerId === scope.userId || status === 'revealed')) view.term = termById.get(game.termId)?.label
   if (game.status === 'revealed') view.guesses = game.guesses.filter(g => eligible.includes(g.userId)).map(({userId,answer,correct})=>({userId,answer,correct}))
   return view
 }
@@ -134,7 +141,7 @@ async function start(scope, body) {
   if (!term) throw invalid('请选择有效题目')
   const strokes = normalizeStrokes(body?.strokes)
   const existing = await Games.findById(scope.key).lean()
-  if (existing?.status === 'active' && scope.members.includes(existing.drawerId)) throw conflict('还有一局没揭晓，请先完成这一局')
+  if (existing?.status === 'active' && invitation(existing, waiting(existing))?.remainingMs !== 0 && scope.members.includes(existing.drawerId)) throw conflict('还有一局没揭晓，请先完成这一局')
   const eligibleIds = await allowedPlayers(scope)
   if (!eligibleIds.length) throw invalid('至少需要一位可以参与的好友')
   const patch = {
@@ -170,7 +177,9 @@ async function update(scope, body, reveal) {
     if (!existing || existing.gameId !== gameId || !participates(existing,scope)) throw hide()
     if (reveal && existing.drawerId !== scope.userId) throw new HttpError('只有画的人能揭晓答案',403)
     if (!reveal && !existing.eligibleIds.includes(scope.userId)) throw new HttpError('画的人不用猜自己的画',403)
-    if (existing.status !== 'active') return toView(existing,scope)
+    const at = new Date()
+    const current = toView(existing,scope,undefined,at)
+    if (current.status !== 'active') return current
     let fields = { status:'revealed' }, myResult
     if (!reveal) {
       const mine = existing.guesses.filter(g => g.userId === scope.userId)
@@ -184,8 +193,8 @@ async function update(scope, body, reveal) {
       fields = { correctBy, guesses:[...existing.guesses,{userId:scope.userId,answer,correct}],
         status:eligibleMembers(existing,scope).every(id => correctBy.includes(id)) ? 'revealed' : 'active' }
     }
-    const changed = await Games.findOneAndUpdate({_id:scope.key,gameId,version:existing.version},
-      {$set:{...fields,updatedAt:new Date()},$inc:{version:1}},{new:true}).lean()
+    const changed = await Games.findOneAndUpdate({_id:scope.key,gameId,version:existing.version,status:'active',...notExpired('guesses.0',at)},
+      {$set:{...fields,updatedAt:at},$inc:{version:1}},{new:true}).lean()
     if (changed) {
       // Wrong guesses update only the guesser's result; do not wake the whole group.
       if (reveal || changed.status === 'revealed') await publish(scope,changed, [changed.drawerId,...eligibleMembers(changed,scope)].filter(id=>scope.members.includes(id)))
@@ -194,6 +203,22 @@ async function update(scope, body, reveal) {
     }
   }
   throw conflict('画局正在更新，请再试一次')
+}
+
+async function cancel(scope, body) {
+  const gameId = validGameId(body)
+  const existing = await Games.findById(scope.key).lean()
+  if (!existing || existing.gameId !== gameId || !participates(existing,scope)) throw hide()
+  if (existing.drawerId !== scope.userId) throw new HttpError('只有发起人能取消邀请',403)
+  const at = new Date()
+  const current = toView(existing,scope,undefined,at)
+  if (current.status === 'expired' || current.status === 'cancelled') return current
+  if (!current.invite) throw conflict('已经有人参与，无法取消邀请')
+  const next = await Games.findOneAndUpdate({_id:scope.key,gameId,version:existing.version,status:'active',...notExpired('guesses.0',at)},
+    {$set:{status:'cancelled',updatedAt:at},$inc:{version:1}},{new:true,runValidators:true}).lean()
+  if (!next) throw conflict('画局状态已更新，请刷新后再试')
+  await publish(scope,next,[next.drawerId,...eligibleMembers(next,scope)])
+  return toView(next,scope)
 }
 
 router.get('/terms',auth,async ctx => {
@@ -217,10 +242,16 @@ for (const [path,reveal] of [['/guess',false],['/reveal',true]]) router.post(pat
   ctx.body = Response.success({game:await update(scope,body,reveal)})
 })
 
+router.post('/cancel',auth,async ctx => {
+  const body = ctx.request.body
+  const scope = await scopeFor(ctx.state.drawUser,body)
+  ctx.body = Response.success({game:await cancel(scope,body)})
+})
+
 async function listGameNotices(userId) {
   const uid = String(userId)
   if (!oid.test(uid)) return []
-  const rows = await Games.find({status:'active',eligibleIds:uid,correctBy:{$ne:uid}})
+  const rows = await Games.find({status:'active',eligibleIds:uid,correctBy:{$ne:uid},...notExpired('guesses.0')})
     .sort({updatedAt:-1}).limit(20).select('gameId version groupId peerIds updatedAt').lean()
   if (!rows.length) return []
   const direct = rows.filter(row=>!row.groupId && row.peerIds?.length === 2 && row.peerIds.includes(uid))

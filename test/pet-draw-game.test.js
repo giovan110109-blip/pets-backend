@@ -146,4 +146,23 @@ test('real Mongo plus HTTP: private and group rounds, duplicate start races, not
   assert.equal(finalRaced.correctCount,2)
   assert.equal(finalRaced.guesses.length,2)
   assert.ok(await Games.countDocuments()===2)
+  const wait=(await call('/start',a,{groupId,...launch})).game
+  assert.equal(wait.invite.canCancel,true)
+  assert.equal((await call('?groupId='+groupId,c)).game.invite.canCancel,false)
+  await call('/cancel',c,{groupId,gameId:wait.id},403)
+  const cancelled=(await call('/cancel',a,{groupId,gameId:wait.id})).game
+  assert.equal(cancelled.status,'cancelled')
+  assert.equal(cancelled.strokes.length,0)
+  assert.equal((await call('/guess',c,{groupId,gameId:wait.id,answer:'猫砂盆'})).game.status,'cancelled')
+  assert.equal((await call('/cancel',a,{groupId,gameId:wait.id})).game.status,'cancelled')
+  const overdue=(await call('/start',a,{groupId,...launch})).game
+  await Games.updateOne({gameId:overdue.id},{$set:{updatedAt:new Date(Date.now()-310_000)}})
+  assert.equal((await call('?groupId='+groupId,c)).game.status,'expired')
+  assert.ok(!(await draw.listGameNotices(c)).some(n=>n.gameId===overdue.id))
+  assert.equal((await call('/guess',c,{groupId,gameId:overdue.id,answer:'猫砂盆'})).game.status,'expired')
+  const restarted=(await call('/start',a,{groupId,...launch})).game
+  assert.notEqual(restarted.id,overdue.id)
+  const guess=(await call('/guess',c,{groupId,gameId:restarted.id,answer:'浴缸'})).game
+  assert.equal(guess.invite,undefined)
+  await call('/cancel',a,{groupId,gameId:restarted.id},409)
 })

@@ -12,7 +12,7 @@ const schema = new mongoose.Schema({
   guesses: { type: [mongoose.Schema.Types.Mixed], default: [] },
   correctBy: { type: [String], default: [] },
   version: { type: Number, required: true },
-  status: { type: String, enum: ['active', 'revealed'], required: true },
+  status: { type: String, enum: ['active', 'revealed', 'cancelled'], required: true },
   updatedAt: { type: Date, required: true },
 }, { versionKey: false })
 

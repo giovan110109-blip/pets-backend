@@ -1,6 +1,8 @@
 const { randomUUID } = require('node:crypto')
 const { HttpError } = require('../utils/response')
 
+const { invitation, notExpired } = require('./petGameInvitation')
+const waiting = game => game?.moves?.length === 1
 const BOARD_SIZE = 15
 const MAX_NOTICES = 24
 const HEX_ID = /^[a-f0-9]{24}$/i
@@ -40,10 +42,16 @@ function lineFor(moves, x, y, player) {
 }
 
 const playerFor = (game, userId) => game.blackId === String(userId) ? 'black' : 'white'
-const view = (game, userId) => game ? {
-  id: game.gameId, version: game.version, moves: game.moves, turn: game.turn,
-  you: playerFor(game, userId), status: game.status, winner: game.winner, winningLine: game.winningLine, updatedAt: game.updatedAt,
-} : null
+function view(game, userId, now) {
+  if (!game) return null
+  const invite = invitation(game, waiting(game), now)
+  const expired = invite?.remainingMs === 0
+  return { id: game.gameId, version: game.version, moves: game.moves, turn: expired ? null : game.turn,
+    you: playerFor(game, userId), status: expired ? 'expired' : game.status, winner: game.winner,
+    winningLine: game.winningLine, updatedAt: game.updatedAt,
+    ...(invite && !expired ? { invite: { ...invite, canCancel: playerFor(game, userId) === 'black' } } : {}),
+  }
+}
 
 // One bounded record per pair. Every update compares the game identity and version,
 // so simultaneous starts or clicks cannot produce two active games or overwrite a move.
@@ -51,10 +59,10 @@ function makeStore(collectionFor, { now = () => new Date(), id = randomUUID, onC
   async function committed(game, userId, peerId) {
     try { await onCommit([userId, peerId], userId) }
     catch { console.warn('[pets-gomoku] unable to publish update; polling remains active') }
-    return view(game, userId)
+    return view(game, userId, now())
   }
   const query = (userId, peerId) => ({ _id: pairKey(userId, peerId) })
-  const get = async (userId, peerId) => view(await collectionFor().findOne(query(userId, peerId)), userId)
+  const get = async (userId, peerId) => view(await collectionFor().findOne(query(userId, peerId)), userId, now())
   async function start(user, peer, x, y) {
     coordinates(x, y)
     const userId = String(user)
@@ -62,7 +70,8 @@ function makeStore(collectionFor, { now = () => new Date(), id = randomUUID, onC
     const key = query(userId, peer)
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const previous = await collection.findOne(key)
-      if (previous?.status === 'active') return view(previous, userId)
+      const current = view(previous, userId, now())
+      if (current?.status === 'active') return current
       const next = {
         ...key, gameId: id(), blackId: userId, whiteId: String(peer), version: 1,
         moves: [{ x, y, player: 'black' }], status: 'active', turn: 'white',
@@ -96,6 +105,8 @@ function makeStore(collectionFor, { now = () => new Date(), id = randomUUID, onC
     if (!existing) throw new HttpError('棋局不存在或已经换局，请刷新', 404)
     if (existing.version !== version) throw new HttpError('棋局刚更新，请刷新再试', 409)
     if (existing.status !== 'active') throw new HttpError('这局已经结束', 409)
+    const at = now()
+    if (invitation(existing, waiting(existing), at)?.remainingMs === 0) throw new HttpError('邀请已超时，请重新发起', 409)
     const player = playerFor(existing, userId)
     if (existing.turn !== player) throw new HttpError('还没轮到你', 409)
     if (existing.moves.some(move => move.x === x && move.y === y)) throw new HttpError('这里已经有棋子', 409)
@@ -103,8 +114,27 @@ function makeStore(collectionFor, { now = () => new Date(), id = randomUUID, onC
     const winningLine = lineFor(moves, x, y, player)
     const status = winningLine.length ? 'won' : moves.length === BOARD_SIZE ** 2 ? 'draw' : 'active'
     const next = { ...existing, moves, winningLine, status, winner: status === 'won' ? player : null,
-      turn: status === 'active' ? opposite(player) : null, version: version + 1, updatedAt: now() }
-    if ((await collection.replaceOne({ ...filter, version, status: 'active', turn: player }, next)).matchedCount !== 1) {
+      turn: status === 'active' ? opposite(player) : null, version: version + 1, updatedAt: at }
+    if ((await collection.replaceOne({ ...filter, version, status: 'active', turn: player, ...notExpired('moves.1', at) }, next)).matchedCount !== 1) {
+      throw new HttpError('棋局刚更新，请刷新再试', 409)
+    }
+    return committed(next, userId, String(peer))
+  }
+
+  async function cancel(user, peer, gameId) {
+    if (typeof gameId !== 'string' || !GAME_ID.test(gameId)) throw new HttpError('棋局标识无效', 400)
+    const userId = String(user)
+    const collection = collectionFor()
+    const key = { ...query(userId, peer), gameId }
+    const existing = await collection.findOne(key)
+    if (!existing) throw new HttpError('棋局不存在或已经换局，请刷新', 404)
+    if (existing.blackId !== userId) throw new HttpError('只有发起人能取消邀请', 403)
+    const at = now()
+    const current = view(existing, userId, at)
+    if (['expired', 'cancelled'].includes(current.status)) return current
+    if (!current.invite) throw new HttpError('对局已开始，无法取消邀请', 409)
+    const next = { ...existing, status: 'cancelled', turn: null, version: existing.version + 1, updatedAt: at }
+    if ((await collection.replaceOne({ ...key, version: existing.version, status: 'active', ...notExpired('moves.1', at) }, next)).matchedCount !== 1) {
       throw new HttpError('棋局刚更新，请刷新再试', 409)
     }
     return committed(next, userId, String(peer))
@@ -115,7 +145,7 @@ function makeStore(collectionFor, { now = () => new Date(), id = randomUUID, onC
     const user = String(userId)
     const docs = await collectionFor().find({
       _id: { $in: keys }, status: 'active',
-      $or: [{ blackId: user, turn: 'black' }, { whiteId: user, turn: 'white' }],
+      $and: [{ $or: [{ blackId: user, turn: 'black' }, { whiteId: user, turn: 'white' }] }, notExpired('moves.1', now())],
     }, { projection: { gameId: 1, blackId: 1, whiteId: 1, version: 1, updatedAt: 1 } })
       .sort({ updatedAt: -1 }).limit(MAX_NOTICES).toArray()
     return docs.map(game => ({
@@ -124,7 +154,7 @@ function makeStore(collectionFor, { now = () => new Date(), id = randomUUID, onC
     }))
   }
 
-  return { get, start, move, notices }
+  return { get, start, move, cancel, notices }
 }
 
 module.exports = { lineFor, makeStore, pairKey, peerKey }

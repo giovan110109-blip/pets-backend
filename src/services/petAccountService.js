@@ -40,8 +40,15 @@ async function request(path, bearer, acceptable = [], origin = settings.origin, 
       redirect: 'error', signal: AbortSignal.timeout(3500),
     })
     if (!res.ok) {
-      if (acceptable.includes(res.status)) throw new HttpError(res.status === 401 ? '登录已失效，请重新登录'
-        : res.status === 429 ? '账号校验请求过于频繁，请稍后重试' : '当前账号没有权限', res.status)
+      if (acceptable.includes(res.status)) {
+        if (res.status === 429) {
+          const raw = res.headers.get('retry-after') ?? ''
+          const seconds = /^\d{1,3}$/.test(raw) ? Number(raw) : 0
+          throw new HttpError('账号校验请求过于频繁，请稍后重试', 429,
+            { code: 'PET_SESSION_RATE_LIMIT', retryAfterSeconds: seconds >= 1 && seconds <= 300 ? seconds : 10 })
+        }
+        throw new HttpError(res.status === 401 ? '登录已失效，请重新登录' : '当前账号没有权限', res.status)
+      }
       throw unknown()
     }
     const payload = await res.json()
@@ -104,7 +111,8 @@ async function getPetRelationship(userId) {
   return PetRelationship.findOne({ memberIds: userId, active: true }).sort({ createdAt: 1, _id: 1 }).lean()
 }
 
-const reusableSessionReads = /^\/api\/pets\/(?:social(?:\/(?:capabilities|recent|record))?|chat\/(?:poll|messages))\/?$/
+// Account/profile mutations, WS auth and unrelated GETs continue to require a live check.
+const reusableSessionReads = /^\/api\/pets\/(?:social(?:\/(?:capabilities|recent|record))?|chat\/(?:poll|messages)|friends(?:\/profile)?|games\/(?:gomoku|draw(?:\/terms)?))\/?$/
 const runInAuthorityScope = (ctx, next) => scope.run({
   grants: new Map(), readOnly: (ctx.method === 'GET' || ctx.method === 'HEAD') && reusableSessionReads.test(ctx.path),
 }, next)

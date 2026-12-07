@@ -37,11 +37,16 @@ test('migrated features with isolated Mongo, original-authority contract and act
   await seed.db.collection('petrelationships').insertOne({ _id:'legacy', memberIds:[a,b], active:true, threadKey:'legacy-chat-fixture' })
   const denied = new Set()
   let unavailable = false
+  let rateLimited = false
   const auth = createServer((req, res) => {
     const finish = (code, data) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ code, success:code === 200, data })) }
     if (unavailable || !req.headers['x-request-timestamp']) return finish(503, null)
     const bearer = req.headers.authorization
     if (req.url === '/api/pets/auth/session') {
+      if (rateLimited) {
+        res.setHeader('Retry-After', '7')
+        return finish(429, null)
+      }
       const user = accountTokens.get(bearer)
       if (!user) return finish(401, null)
       if (denied.has(user)) return finish(403, null)
@@ -81,13 +86,37 @@ test('migrated features with isolated Mongo, original-authority contract and act
   await call('/api/admin/pet-assets?kind=role', limitedBearer, null, 403)
   await call('/api/admin/pet-assets?kind=role', petOnlyBearer, null, 403)
   await call('/api/admin/pet-overview/users', adminBearer, null, 404)
+  rateLimited = true
+  const deferred = await fetch(base + '/api/pets/friends?groups=1', { headers: { Authorization: alice } })
+  assert.equal(deferred.status, 429)
+  assert.equal(deferred.headers.get('retry-after'), '7')
+  assert.deepEqual((await deferred.json()).details, { code:'PET_SESSION_RATE_LIMIT', retryAfterSeconds:7 })
+  rateLimited = false
   const roster = await call('/api/pets/friends?groups=1', alice)
   assert.equal(roster.mentionsVersion, 1)
   assert.equal(roster.mentionAllVersion, 1)
   assert.equal(roster.pushVersion, 1)
+  assert.equal(roster.gamesVersion, 1)
   const fresh = await call('/api/pets/friends', eve)
   const applied = await call('/api/pets/friends/requests', alice, { code: fresh.code })
   await call('/api/pets/friends/requests/' + applied.id + '/respond', eve, { action: 'accept' })
+  const gameBase = '/api/pets/games/'
+  const chess = (await call(gameBase + 'gomoku/start', alice, {peerId:String(outsider),x:7,y:7})).game
+  const drawing = (await call(gameBase + 'draw/start', alice, {peerId:String(outsider),termId:'litter-box',
+    strokes:[{color:'#353535',width:4,erase:false,points:[[.2,.3],[.4,.35]]}]})).game
+  const plainPoll = await call('/api/pets/chat/poll?all=1', eve)
+  assert.equal(plainPoll.gameNotices, undefined)
+  const gamePoll = await call('/api/pets/chat/poll?all=1&gameNotices=1', eve)
+  assert.equal(gamePoll.gameNotices.length, 2)
+  assert.equal(gamePoll.gameNotices.find(n=>n.kind==='gomoku').gameId,chess.id)
+  const incomingDraw=gamePoll.gameNotices.find(n=>n.kind==='draw')
+  assert.equal(incomingDraw.gameId,drawing.id)
+  assert.equal(incomingDraw.term, undefined)
+  assert.equal(incomingDraw.strokes, undefined)
+  const answered=await call(gameBase+'draw/guess',eve,{peerId:String(a),gameId:drawing.id,answer:'猫砂盆'})
+  assert.equal(answered.game.status,'revealed')
+  const nextPoll = await call('/api/pets/chat/poll?all=1&gameNotices=1', eve)
+  assert.deepEqual(nextPoll.gameNotices.map(n=>n.kind),['gomoku'])
   const direct = await call('/api/pets/chat/messages', alice, { conversationId:'legacy-chat-fixture', kind:'text', clientId:randomUUID(), text:'新服务私聊' })
   assert.ok((await call('/api/pets/chat/messages?conversationId=legacy-chat-fixture', bob)).messages.some(item => item.id === direct.id))
   const directory = await call('/api/pets/friends', alice)

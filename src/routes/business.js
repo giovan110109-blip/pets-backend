@@ -8,6 +8,7 @@ const json = koaBody({ multipart: false, urlencoded: false, text: false, jsonLim
 const businessRoutes = [
   './modules/petAssetManagement', './modules/petChat', './modules/petQuickReminders',
   './modules/petReminders', './modules/petSocial', './modules/petPresence', './modules/petOverview',
+  './modules/petGomoku', './modules/petDrawGame',
 ]
 
 function mountBusiness(app, { releases = false } = {}) {

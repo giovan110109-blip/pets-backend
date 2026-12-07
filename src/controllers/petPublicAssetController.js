@@ -7,7 +7,6 @@ const { getSessionUser } = require('../services/petAccountService')
 const assets = require('../services/petPublicAssetService')
 
 const active = new Set()
-const limits = new Map()
 async function uploadPublicAsset(ctx) {
   ctx.set('Cache-Control', 'no-store')
   const user = await getSessionUser(ctx.get('Authorization'))
@@ -16,14 +15,9 @@ async function uploadPublicAsset(ctx) {
   if (!Number.isSafeInteger(length) || length <= 0) throw new HttpError('素材上传缺少文件大小', 411)
   if (length > assets.MAX_PACKAGE + 128 * 1024) throw new HttpError('素材包不能超过 16 MiB', 413)
   const owner = String(user._id)
-  const now = Date.now()
-  for (const [id, slot] of limits) if (slot.expiry <= now) limits.delete(id)
-  const slot = limits.get(owner) || { count: 0, expiry: now + 3_600_000 }
-  if (active.has(owner) || active.size >= 2 || slot.count >= 12 || (!limits.has(owner) && limits.size >= 2000)) {
+  if (active.has(owner) || active.size >= 2) {
     throw new HttpError('上传过于频繁，请稍后重试', 429)
   }
-  slot.count++
-  limits.set(owner, slot)
   active.add(owner)
   let temp
   try {

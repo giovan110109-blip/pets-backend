@@ -15,10 +15,13 @@ if (original.origin!=='http://homepage-server:8998' || original.href!==original.
 const tokenRE=/^Bearer pets_[a-f0-9]{64}$/i
 const getLocalAuth=(req)=>typeof req.headers.authorization==='string'?req.headers.authorization:''
 const authorityPath='/api/pets/auth/session'
+const SESSION_READ_TTL_MS=60_000
+const MAX_SESSION_ENTRIES=256
+const DEFAULT_RETRY_SECONDS=10
 const safeProduct= /^\/api\/admin\/users\/([a-f0-9]{24})\/products\/desktop-pets\/access$/i
 const privateProductsOrigin='http://homepage-server:18998'
 const listen=async(s,port,host='127.0.0.1')=>{s.listen(port,host);await once(s,'listening')}
-function send(res,status,data){res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(data))}
+function send(res,status,data,headers={}){res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store',...headers});res.end(JSON.stringify(data))}
 function err(res,status,message){send(res,status,{success:false,code:status,data:null,message})}
 function legacyReq(path,bearer){return fetch(legacy+path,{redirect:'error',signal:AbortSignal.timeout(3200),headers:{Authorization:bearer,'X-Request-Timestamp':String(Date.now()),Accept:'application/json'}})}
 function pipe(req,res,port) {
@@ -51,10 +54,32 @@ async function main(){
   await listen(policy,19002,privateHost)
   const sessions=new Map()
   const sessionKey=bearer=>createHash('sha256').update(bearer).digest('hex')
-  const forgetSession=bearer=>sessions.delete(sessionKey(bearer))
+  function forgetSession(bearer){
+    const key=sessionKey(bearer)
+    const entry=sessions.get(key)
+    if(entry)entry.invalidated=true
+    sessions.delete(key)
+  }
+  function reserveRead(key,now){
+    for(const [id,entry] of sessions)
+      if(!entry.pending && (entry.expiresAt ?? entry.retryAt ?? 0)<=now)sessions.delete(id)
+    if(sessions.size>=MAX_SESSION_ENTRIES){
+      const evict=[...sessions].find(([,entry])=>!entry.pending)
+      if(!evict)return null
+      sessions.delete(evict[0])
+    }
+    const entry={}
+    sessions.set(key,entry)
+    return entry
+  }
   async function fetchCurrent(bearer){
     const r=await legacyReq(authorityPath,bearer)
-    if(!r.ok)return {status:[401,403,429].includes(r.status)?r.status:503}
+    if(r.status===429){
+      const raw=r.headers?.get('retry-after') ?? ''
+      const seconds=/^\d{1,3}$/.test(raw)?Number(raw):0
+      return {status:429,retryAfter:seconds>=1&&seconds<=300?seconds:DEFAULT_RETRY_SECONDS}
+    }
+    if(!r.ok)return {status:[401,403].includes(r.status)?r.status:503}
     const json=await r.json()
     const a=json.data?.account
     return json.success===true && typeof a?.username==='string' && a.username &&
@@ -66,18 +91,22 @@ async function main(){
     if(!readOnly){
       // Writes, explicit login verification and WebSocket auth always check the original authority.
       const result=await fetchCurrent(bearer)
-      if(result.status!==200)sessions.delete(key)
+      if(result.status===401||result.status===403)forgetSession(bearer)
       return result
     }
+    const now=Date.now()
     const existing=sessions.get(key)
     if(existing?.pending)return existing.pending
-    if(existing?.result&&existing.expiresAt>Date.now())return existing.result
-    if(sessions.size>=256)sessions.delete(sessions.keys().next().value)
-    const entry={}
-    sessions.set(key,entry)
+    if(existing?.result&&existing.expiresAt>now)return existing.result
+    if(existing?.retryAt>now)return {status:429,retryAfter:Math.ceil((existing.retryAt-now)/1000)}
+    const entry=reserveRead(key,now)
+    if(!entry)return {status:503}
+    // Capture when validation started so network latency cannot extend the cache lifetime.
     entry.pending=fetchCurrent(bearer).then(result=>{
+      if(entry.invalidated)return {status:503}
       if(sessions.get(key)===entry){
-        if(result.status===200){entry.result=result;entry.expiresAt=Date.now()+2500}
+        if(result.status===200){entry.result=result;entry.expiresAt=now+SESSION_READ_TTL_MS}
+        else if(result.status===429){entry.retryAt=Date.now()+result.retryAfter*1000}
         else sessions.delete(key)
       }
       return result
@@ -85,16 +114,20 @@ async function main(){
       .finally(()=>{entry.pending=undefined})
     return entry.pending
   }
-  function sessionError(res,status){
-    return err(res,status,status===429?'账号校验请求过于频繁，请稍后重试':
-      status===503?'账号服务暂不可用，请稍后重试':'请登录有桌宠产品权限的账号')
+  function sessionError(res,{status,retryAfter}){
+    if(status===429){
+      const seconds=retryAfter ?? DEFAULT_RETRY_SECONDS
+      return send(res,429,{success:false,code:429,data:null,message:'账号校验请求过于频繁，请稍后重试',
+        details:{retryAfterSeconds:seconds}},{'Retry-After':String(seconds)})
+    }
+    return err(res,status,status===503?'账号服务暂不可用，请稍后重试':'请登录有桌宠产品权限的账号')
   }
   async function replySession(req,res,readOnly){
     try{
       const t=await current(getLocalAuth(req),readOnly)
-      if(t.status!==200)return sessionError(res,t.status)
+      if(t.status!==200)return sessionError(res,t)
       return send(res,200,{success:true,code:200,data:{account:t.account}})
-    }catch{return sessionError(res,503)}
+    }catch{return sessionError(res,{status:503})}
   }
   const account=http.createServer((req,res)=>{
     if(req.method!=='GET'||req.url!==authorityPath)return err(res,404,'未提供此接口')
@@ -127,13 +160,13 @@ async function main(){
       if(accountRoute) {
         const bearer=getLocalAuth(req)
         const result=await current(bearer)
-        if(result.status!==200)return sessionError(res,result.status)
+        if(result.status!==200)return sessionError(res,result)
         // A successful logout or profile update must not leave a gateway read snapshot.
         forgetSession(bearer)
         res.once?.('finish',()=>forgetSession(bearer))
         return pipe(req,res,8998)
       }
-      if(/^\/api\/pets\/(?:assets|friends|chat|quick-reminders|reminders|social|presence)(?:\/|$)/.test(pathname)||
+      if(/^\/api\/pets\/(?:assets|friends|chat|quick-reminders|reminders|social|presence|games)(?:\/|$)/.test(pathname)||
          pathname==='/api/upload'&&req.headers['x-pets-public-asset']==='1')return pipe(req,res,target)
       return err(res,404,'此联调入口不代理其他产品或发版')
     }catch{return err(res,503,'本机联调暂不可用')}

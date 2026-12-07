@@ -31,6 +31,10 @@ module.exports = async (ctx, next) => {
       logger.error("Unhandled error:", err);
     }
 
+    if (status === 429 && err.details?.code === "PET_SESSION_RATE_LIMIT") {
+      const seconds = err.details.retryAfterSeconds;
+      if (Number.isInteger(seconds) && seconds >= 1 && seconds <= 300) ctx.set("Retry-After", String(seconds));
+    }
     ctx.status = status;
     ctx.body = Response.fromError(err, status);
   }

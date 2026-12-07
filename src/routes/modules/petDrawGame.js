@@ -1,0 +1,245 @@
+const Router = require('@koa/router')
+const { randomBytes } = require('node:crypto')
+const { HttpError, Response } = require('../../utils/response')
+const { getSessionUser, assertProductAccess } = require('../../services/petAccountService')
+const friends = require('../../services/petFriendService')
+const groups = require('../../services/petGroupService')
+const push = require('../../services/petChatPushService')
+const User = require('../../models/user')
+const Games = require('../../models/petDrawGame')
+const Group = require('../../models/petChatGroup')
+const Friendship = require('../../models/petFriendship')
+
+const router = new Router({ prefix: '/api/pets/games/draw' })
+const oid = /^[a-f0-9]{24}$/i
+const TERMS = Object.freeze([
+  { id: 'litter-box', label: '猫砂盆', alternatives: ['猫沙盆','猫厕所','猫砂盒','猫砂箱'] },
+  { id: 'paper-plane', label: '纸飞机', alternatives: ['纸飞行机'] },
+  { id: 'jellyfish', label: '水母', alternatives: ['海蜇'] },
+  { id: 'umbrella', label: '雨伞', alternatives: ['伞','撑伞'] },
+  { id: 'ice-cream', label: '冰淇淋', alternatives: ['冰激凌','雪糕','甜筒'] },
+  { id: 'snowman', label: '雪人', alternatives: ['堆雪人'] },
+  { id: 'hot-air-balloon', label: '热气球', alternatives: ['热空气球'] },
+  { id: 'panda', label: '熊猫', alternatives: ['大熊猫'] },
+  { id: 'watermelon', label: '西瓜', alternatives: [] },
+  { id: 'cactus', label: '仙人掌', alternatives: ['仙人球'] },
+  { id: 'telescope', label: '望远镜', alternatives: ['天文望远镜'] },
+  { id: 'coffee', label: '咖啡', alternatives: ['一杯咖啡','咖啡杯'] },
+])
+const termById = new Map(TERMS.map(t => [t.id,t]))
+const MAX_ATTEMPTS_PER_USER = 12
+const hide = () => new HttpError('互动不存在或当前账号没有权限',404)
+const invalid = message => new HttpError(message,400)
+const conflict = message => new HttpError(message,409)
+
+async function auth(ctx, next) {
+  ctx.set('Cache-Control','private, no-store')
+  ctx.vary('Authorization')
+  ctx.state.drawUser = String((await getSessionUser(ctx.get('Authorization')))._id)
+  await next()
+}
+
+async function friendScope(userId, peerId) {
+  const ids = [userId,peerId].sort()
+  let pair = await friends.getConversation(userId,'pet-friends:' + ids.join(':'))
+  if (!pair) pair = await friends.legacyPair(userId)
+  if (!pair || !friends.canSend(pair) || !pair.memberIds?.some(id => String(id) === peerId)) throw hide()
+  const peer = await User.findById(peerId).select('status roleIds').lean()
+  try { await assertProductAccess(peer) }
+  catch (e) { if (e.status === 403) throw hide(); throw e }
+  return { key:'friend:' + ids.join(':'), peerIds:ids, members:ids, userId }
+}
+
+async function scopeFor(userId, query) {
+  if (!query || (query.peerId === undefined) === (query.groupId === undefined)) throw invalid('请选择好友或群聊')
+  if (query.peerId !== undefined) {
+    if (typeof query.peerId !== 'string' || !oid.test(query.peerId) || query.peerId.toLowerCase() === userId) throw invalid('好友标识无效')
+    return friendScope(userId,query.peerId.toLowerCase())
+  }
+  const g = query.groupId
+  if (typeof g !== 'string') throw invalid('群聊标识无效')
+  const id = (g.startsWith(groups.PREFIX) ? g.slice(groups.PREFIX.length) : g).toLowerCase()
+  if (!oid.test(id)) throw invalid('群聊标识无效')
+  const group = await groups.groupFor(userId,id)
+  return { key:'group:' + id, groupId:id, members:group.members.map(m => String(m.userId)), userId }
+}
+
+function normalizeStrokes(input) {
+  if (!Array.isArray(input) || !input.length || input.length > 100) throw invalid('请先画一笔，最多 100 笔')
+  let total = 0
+  const rows = input.map(stroke => {
+    const { color, width, erase, points } = stroke || {}
+    if (typeof color !== 'string' || !/^#(?:[a-f0-9]{3}|[a-f0-9]{6})$/i.test(color) ||
+      !Number.isInteger(width) || width < 1 || width > 32 || typeof erase !== 'boolean' ||
+      !Array.isArray(points) || !points.length || points.length > 400) throw invalid('笔迹参数无效')
+    total += points.length
+    if (total > 3600) throw invalid('这张画太复杂了，请减少一些笔迹')
+    const c = color.toLowerCase()
+    const path = points.map(p => {
+      if (!Array.isArray(p) || p.length !== 2 || !p.every(n => typeof n === 'number' && Number.isFinite(n) && n >= 0 && n <= 1)) throw invalid('笔迹坐标无效')
+      return p.map(n => Number(n.toFixed(4)))
+    })
+    return { color:c.length === 4 ? '#' + [...c.slice(1)].map(n=>n+n).join('') : c, width, erase, points:path }
+  })
+  if (!rows.some(s => !s.erase)) throw invalid('请先画一笔')
+  if (Buffer.byteLength(JSON.stringify(rows)) > 64*1024) throw invalid('这张画太大了，请减少一些笔迹')
+  return rows
+}
+
+const eligibleMembers = (game, scope) => game.eligibleIds.filter(id => scope.members.includes(id))
+const participates = (game,scope) => game.drawerId === scope.userId || game.eligibleIds.includes(scope.userId)
+
+function toView(game, scope, myResult) {
+  if (!game || !participates(game,scope)) return null
+  const eligible = eligibleMembers(game,scope)
+  const mine = game.guesses.filter(g => g.userId === scope.userId).at(-1)
+  const view = {
+    id:game.gameId, version:game.version, drawerId:game.drawerId, strokes:game.strokes,
+    status:game.status, isDrawer:game.drawerId === scope.userId,
+    myCanGuess:game.status === 'active' && eligible.includes(scope.userId) && !game.correctBy.includes(scope.userId),
+    correctCount:eligible.filter(id => game.correctBy.includes(id)).length,
+    eligibleCount:eligible.length, updatedAt:game.updatedAt,
+  }
+  if (myResult || mine) view.myResult = myResult || (mine.correct ? 'correct' : 'wrong')
+  if (game.drawerId === scope.userId || game.status === 'revealed') view.term = termById.get(game.termId)?.label
+  if (game.status === 'revealed') view.guesses = game.guesses.filter(g => eligible.includes(g.userId)).map(({userId,answer,correct})=>({userId,answer,correct}))
+  return view
+}
+
+async function allowedPlayers(scope) {
+  if (!scope.groupId) return scope.members.filter(id => id !== scope.userId)
+  const users = await User.find({ _id:{ $in:scope.members.filter(id => id !== scope.userId) }, status:'active' }).select('status roleIds').lean()
+  const results = await Promise.all(users.map(async user => {
+    try { await assertProductAccess(user); return String(user._id) }
+    catch (e) { if (e.status === 403) return null; throw e }
+  }))
+  return results.filter(Boolean).sort()
+}
+
+function validGameId(body) {
+  if (typeof body?.gameId !== 'string' || !oid.test(body.gameId)) throw invalid('画局标识无效')
+  return body.gameId.toLowerCase()
+}
+
+async function publish(scope, game, targets) {
+  // The game row is authoritative. A missed notification is picked up by the next read.
+  try { await push.publish(targets ?? scope.members,'dirty',game.gameId) }
+  catch { /* optional hint */ }
+}
+
+async function start(scope, body) {
+  const term = termById.get(body?.termId)
+  if (!term) throw invalid('请选择有效题目')
+  const strokes = normalizeStrokes(body?.strokes)
+  const existing = await Games.findById(scope.key).lean()
+  if (existing?.status === 'active' && scope.members.includes(existing.drawerId)) throw conflict('还有一局没揭晓，请先完成这一局')
+  const eligibleIds = await allowedPlayers(scope)
+  if (!eligibleIds.length) throw invalid('至少需要一位可以参与的好友')
+  const patch = {
+    gameId:randomBytes(12).toString('hex'), ...(scope.peerIds ? {peerIds:scope.peerIds} : {groupId:scope.groupId}),
+    drawerId:scope.userId, termId:term.id, strokes, eligibleIds, guesses:[], correctBy:[],
+    version:(existing?.version ?? 0)+1, status:'active', updatedAt:new Date(),
+  }
+  try {
+    const next = existing ?
+      await Games.findOneAndUpdate({_id:scope.key,version:existing.version},{$set:patch},{new:true}).lean() :
+      (await Games.create({_id:scope.key,...patch})).toObject()
+    if (!next) throw conflict('画局状态已更新，请刷新后再试')
+    await publish(scope,next,eligibleIds)
+    return next
+  } catch (e) {
+    if (e.code === 11000) throw conflict('好友刚开了新一局，请刷新后再试')
+    throw e
+  }
+}
+
+const normalizedAnswer = value => value.normalize('NFKC').toLowerCase().replace(/[\p{White_Space}\p{Punctuation}]/gu,'')
+async function update(scope, body, reveal) {
+  const gameId = validGameId(body)
+  let answer, normalized
+  if (!reveal) {
+    if (typeof body?.answer !== 'string' || body.answer.length > 160 || /[\u0000-\u001f\u007f]/u.test(body.answer)) throw invalid('请输入 1 到 48 个字符')
+    answer = body.answer.trim()
+    normalized = normalizedAnswer(answer)
+    if (!normalized || [...answer].length > 48) throw invalid('请输入 1 到 48 个字符')
+  }
+  for (let i=0;i<8;i++) {
+    const existing = await Games.findById(scope.key).lean()
+    if (!existing || existing.gameId !== gameId || !participates(existing,scope)) throw hide()
+    if (reveal && existing.drawerId !== scope.userId) throw new HttpError('只有画的人能揭晓答案',403)
+    if (!reveal && !existing.eligibleIds.includes(scope.userId)) throw new HttpError('画的人不用猜自己的画',403)
+    if (existing.status !== 'active') return toView(existing,scope)
+    let fields = { status:'revealed' }, myResult
+    if (!reveal) {
+      const mine = existing.guesses.filter(g => g.userId === scope.userId)
+      if (existing.correctBy.includes(scope.userId)) return toView(existing,scope,'correct')
+      if (mine.some(g => normalizedAnswer(g.answer) === normalized)) return toView(existing,scope,'wrong')
+      if (mine.length >= MAX_ATTEMPTS_PER_USER) throw conflict('本局已猜过多次，等画的人揭晓吧')
+      const t = termById.get(existing.termId)
+      const correct = [t.label,...t.alternatives].some(a => normalizedAnswer(a) === normalized)
+      const correctBy = correct ? [...existing.correctBy,scope.userId] : existing.correctBy
+      myResult = correct ? 'correct' : 'wrong'
+      fields = { correctBy, guesses:[...existing.guesses,{userId:scope.userId,answer,correct}],
+        status:eligibleMembers(existing,scope).every(id => correctBy.includes(id)) ? 'revealed' : 'active' }
+    }
+    const changed = await Games.findOneAndUpdate({_id:scope.key,gameId,version:existing.version},
+      {$set:{...fields,updatedAt:new Date()},$inc:{version:1}},{new:true}).lean()
+    if (changed) {
+      // Wrong guesses update only the guesser's result; do not wake the whole group.
+      if (reveal || changed.status === 'revealed') await publish(scope,changed, [changed.drawerId,...eligibleMembers(changed,scope)].filter(id=>scope.members.includes(id)))
+      else if (myResult === 'correct' && scope.members.includes(changed.drawerId)) await publish(scope,changed,[changed.drawerId])
+      return toView(changed,scope,myResult)
+    }
+  }
+  throw conflict('画局正在更新，请再试一次')
+}
+
+router.get('/terms',auth,async ctx => {
+  ctx.body = Response.success({terms:TERMS.map(({id,label})=>({id,label}))})
+})
+router.get('/',auth,async ctx => {
+  const scope = await scopeFor(ctx.state.drawUser,ctx.query)
+  ctx.body = Response.success({game:toView(await Games.findById(scope.key).lean(),scope)})
+})
+router.post('/start',auth,async ctx => {
+  const body = ctx.request.body
+  const scope = await scopeFor(ctx.state.drawUser,body)
+  ctx.body = Response.success({game:toView(await start(scope,body),scope)})
+})
+for (const [path,reveal] of [['/guess',false],['/reveal',true]]) router.post(path,auth,async ctx => {
+  const body = ctx.request.body
+  const scope = await scopeFor(ctx.state.drawUser,body)
+  ctx.body = Response.success({game:await update(scope,body,reveal)})
+})
+
+async function listGameNotices(userId) {
+  const uid = String(userId)
+  if (!oid.test(uid)) return []
+  const rows = await Games.find({status:'active',eligibleIds:uid,correctBy:{$ne:uid}})
+    .sort({updatedAt:-1}).limit(20).select('gameId version groupId peerIds updatedAt').lean()
+  if (!rows.length) return []
+  const direct = rows.filter(row=>!row.groupId && row.peerIds?.length === 2 && row.peerIds.includes(uid))
+  const groupIds = rows.filter(row=>row.groupId).map(row=>row.groupId)
+  const peers = direct.map(row=>row.peerIds.find(id=>id!==uid))
+  const [pairs, memberships, peersActive] = await Promise.all([
+    direct.length ? Friendship.find({ _id:{$in:direct.map(row=>row.peerIds.join(':'))}, memberIds:uid, active:true })
+      .select('active blockedBy').lean() : [],
+    groupIds.length ? Group.find({ _id:{$in:groupIds}, 'members.userId':uid }).select('_id').lean() : [],
+    peers.length ? User.find({ _id:{$in:peers}, status:'active' }).select('_id').lean() : [],
+  ])
+  const friendPairs = new Set(pairs.filter(friends.canSend).map(row=>String(row._id)))
+  const memberGroups = new Set(memberships.map(row=>String(row._id)))
+  const activeIds = new Set(peersActive.map(row=>String(row._id)))
+  return rows.flatMap(row=>{
+    const peerId = row.peerIds?.find(id=>id!==uid)
+    const target = row.groupId ?
+      (memberGroups.has(row.groupId) ? {groupId:groups.PREFIX+row.groupId} : null) :
+      (peerId && activeIds.has(peerId) && friendPairs.has(row.peerIds.join(':')) ? {peerId} : null)
+    if (!target) return []
+    return [{kind:'draw',...target,gameId:row.gameId,version:row.version,updatedAt:row.updatedAt}]
+  })
+}
+
+module.exports = router
+module.exports.listGameNotices = listGameNotices
+module.exports._test = {normalizeStrokes, normalizedAnswer, toView}

@@ -7,12 +7,12 @@ test('Pets gateway accepts different authorized accounts but keeps original perm
   const internal='e'.repeat(64)
   const authorityKey='f'.repeat(64)
   let grant=true
-  let sessionStatus=200, sessionCalls=0, clock=1000
+  let sessionStatus=200, sessionCalls=0, clock=1000, holdSession=null
   const legacy='http://homepage-server:8998'
   const users={alpha:{id:'1'.repeat(24),username:'alpha'},beta:{id:'2'.repeat(24),username:'beta'}}
   const logins=[]
   const pipes=[]
-  const makeResponse=(status,body)=>({status,ok:status>=200&&status<300,json:async()=>body,text:async()=>JSON.stringify(body)})
+  const makeResponse=(status,body)=>({status,ok:status>=200&&status<300,headers:new Headers(status===429?{'Retry-After':'7'}:{}),json:async()=>body,text:async()=>JSON.stringify(body)})
   const fetch=async(url,opts)=>{
     const p=new URL(url).pathname
     if(p==='/api/pets/auth/login'){
@@ -24,6 +24,7 @@ test('Pets gateway accepts different authorized accounts but keeps original perm
       sessionCalls++
       if(sessionStatus!==200)return makeResponse(sessionStatus,{success:false})
       const name=opts.headers.Authorization===bearer('a')?'alpha':opts.headers.Authorization===bearer('b')?'beta':null
+      if(holdSession)await holdSession
       return makeResponse(name?200:403,{success:!!name,data:{account:users[name]}})
     }
     if(p.startsWith('/internal/pets/product-access/')) {
@@ -55,8 +56,11 @@ test('Pets gateway accepts different authorized accounts but keeps original perm
   const call=(port,method,url,auth,body,headers={})=>new Promise((resolve,reject)=>{
     const req=new EventEmitter()
     Object.assign(req,{method,url,headers:{...headers,...(auth?{authorization:auth}:{})},pipe(){},async *[Symbol.asyncIterator](){if(body)yield JSON.stringify(body)}})
-    let status
-    Promise.resolve(servers.get(port)(req,{writeHead(code){status=code},end(raw){resolve({status,body:JSON.parse(raw)})}})).catch(reject)
+    let status, responseHeaders
+    const res=new EventEmitter()
+    res.writeHead=(code,h)=>{status=code;responseHeaders=h}
+    res.end=raw=>{res.emit('finish');resolve({status,headers:responseHeaders,body:JSON.parse(raw)})}
+    Promise.resolve(servers.get(port)(req,res)).catch(reject)
   })
   for(const [name,key] of [['alpha','a'],['beta','b']]){
     assert.equal((await call(9000,'POST','/api/pets/auth/login',null,{username:name,password:'mock'})).status,200)
@@ -76,19 +80,47 @@ test('Pets gateway accepts different authorized accounts but keeps original perm
   assert.equal(sessionCalls,base+1,'recent reads reuse the validation')
   assert.equal((await call(19001,'GET',session,bearer('b'),null,read)).body.data.account.username,'beta')
   assert.equal(sessionCalls,base+2,'cache never crosses sessions')
+  clock+=59_999
+  for(let i=0;i<120;i++)assert.equal((await call(19001,'GET',session,bearer('a'),null,read)).status,200)
+  assert.equal(sessionCalls,base+2,'high-volume reads still reuse a single result for 60 seconds')
   sessionStatus=429
-  assert.equal((await call(9000,'GET',session,bearer('a'),null,read)).status,429,'public caller cannot request cached validation')
+  const strict=await call(9000,'GET',session,bearer('a'),null,read)
+  assert.equal(strict.status,429,'public caller cannot request cached validation')
+  assert.equal(strict.headers['Retry-After'],'7')
   assert.equal(sessionCalls,base+3,'explicit verification does not proxy a second request')
-  assert.equal((await call(19001,'GET',session,bearer('a'),null,read)).status,429,'rate limit is not disguised as 503, cached grant invalidated')
+  clock+=1
+  const fresh=await call(19001,'GET',session,bearer('a'),null,read)
+  assert.equal(fresh.status,429,'expired authorization fails closed')
+  assert.equal(fresh.body.details.retryAfterSeconds,7)
+  clock+=3000
   sessionStatus=200
+  const quiet=await Promise.all(Array.from({length:12},()=>call(19001,'GET',session,bearer('a'),null,read)))
+  assert.ok(quiet.every(r=>r.status===429&&r.headers['Retry-After']==='4'))
+  assert.equal(sessionCalls,base+4,'requests during cooldown do not amplify upstream rate limiting')
+  clock+=4000
   assert.equal((await call(19001,'GET',session,bearer('a'),null,read)).status,200)
-  clock+=2501
+  clock+=60_000
   sessionStatus=403
   assert.equal((await call(19001,'GET',session,bearer('a'),null,read)).status,403,'read reuse expires')
   sessionStatus=200
   assert.equal((await call(19001,'GET',session,bearer('a'),null,read)).status,200)
   sessionStatus=403
   assert.equal((await call(9000,'PUT','/api/admin/profile',bearer('a'),null,read)).status,403,'write cannot use a cached read')
+  sessionStatus=200
+  assert.equal((await call(19001,'GET',session,bearer('a'),null,read)).status,200)
+  assert.equal((await call(9000,'POST','/api/pets/auth/logout',bearer('a'))).status,200)
+  sessionStatus=401
+  assert.equal((await call(19001,'GET',session,bearer('a'),null,read)).status,401,'logout drops a warm read cache')
+  sessionStatus=200
+  let release
+  holdSession=new Promise(resolve=>{release=resolve})
+  const stale=call(19001,'GET',session,bearer('a'),null,read)
+  holdSession=null
+  assert.equal((await call(9000,'POST','/api/pets/auth/logout',bearer('a'))).status,200)
+  release()
+  assert.equal((await stale).status,503,'an in-flight refresh cannot resurrect a logged-out session')
+  sessionStatus=401
+  assert.equal((await call(19001,'GET',session,bearer('a'),null,read)).status,401)
   sessionStatus=200
   assert.equal((await call(19001,'GET','/api/pets/auth/session',bearer('c'))).status,403)
   assert.equal((await call(19001,'GET','/api/pets/auth/session')).status,401)
@@ -108,6 +140,8 @@ test('Pets gateway accepts different authorized accounts but keeps original perm
   assert.equal((await call(9000,'POST',register,null,{}, {'x-pets-registration':'1'})).body.host,'homepage-server')
   assert.equal(pipes.at(-1).headers['x-pets-registration'],'1')
   assert.equal(pipes.at(-1).path,register)
+  assert.equal((await call(9000,'GET','/api/pets/games/gomoku?peerId='+users.beta.id,bearer('a'))).body.host,'pets-backend-internal')
+  assert.equal((await call(9000,'POST','/api/pets/games/draw/start',bearer('a'),{})).body.host,'pets-backend-internal')
   const owned='/uploads/files/pet-community-'+users.alpha.id+'-0.webp'
   assert.equal((await call(9000,'GET',owned)).body.host,'pets-backend-internal')
   assert.equal((await call(9000,'HEAD',owned)).body.host,'pets-backend-internal')

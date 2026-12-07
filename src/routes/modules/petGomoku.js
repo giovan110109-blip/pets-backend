@@ -1,0 +1,62 @@
+const Router = require('@koa/router')
+const { connection } = require('mongoose')
+const { getSessionUser } = require('../../services/petAccountService')
+const friends = require('../../services/petFriendService')
+const push = require('../../services/petChatPushService')
+const Friendship = require('../../models/petFriendship')
+const User = require('../../models/user')
+const { makeStore, pairKey, peerKey } = require('../../services/petGomokuService')
+const { Response, HttpError } = require('../../utils/response')
+
+const store = makeStore(() => connection.db.collection('pet_gomoku_games'), {
+  onCommit: (participants, actorId) => push.publish(participants, 'dirty', actorId),
+})
+const prefix = '/api/pets/games/gomoku'
+
+function createRouter({ getUser = getSessionUser, friendProfile = friends.profile, gameStore = store } = {}) {
+  const router = new Router({ prefix })
+  async function scope(ctx, next) {
+    ctx.set('Cache-Control', 'private, no-store')
+    ctx.vary('Authorization')
+    const user = await getUser(ctx.get('Authorization'))
+    const input = ctx.method === 'GET' || ctx.method === 'HEAD' ? ctx.query : ctx.request.body || {}
+    const peer = peerKey(user._id, input.peerId)
+    if ((await friendProfile(user._id, peer)).friendStatus !== 'friend') {
+      throw new HttpError('只能和当前好友下棋', 404)
+    }
+    ctx.state.gomoku = { userId: user._id, peer, input }
+    await next()
+  }
+  router.get('/', scope, async ctx => {
+    const { userId, peer } = ctx.state.gomoku
+    ctx.body = Response.success({ game: await gameStore.get(userId, peer) })
+  })
+  router.post('/start', scope, async ctx => {
+    const { userId, peer, input } = ctx.state.gomoku
+    ctx.body = Response.success({ game: await gameStore.start(userId, peer, input.x, input.y) })
+  })
+  router.post('/move', scope, async ctx => {
+    const { userId, peer, input } = ctx.state.gomoku
+    ctx.body = Response.success({ game: await gameStore.move(userId, peer, input.gameId, input.version, input.x, input.y) })
+  })
+  return router
+}
+
+async function listGameNotices(userId, knownPairs) {
+  // The aggregate poll already has the user's existing friendships. Only fetch
+  // profiles for actual pending games, not for the entire friend list every time.
+  const pairs = knownPairs ?? await Friendship.find({
+    memberIds: userId, active: true, everAccepted: true, blockedBy: { $size: 0 },
+  }).select('memberIds active everAccepted blockedBy').lean()
+  const keys = pairs.filter(pair => pair.everAccepted && friends.canSend(pair))
+    .map(pair => friends.otherMember(pair, userId)).filter(Boolean).map(peer => pairKey(userId, peer))
+  const notices = await store.notices(userId, keys)
+  if (!notices.length) return []
+  const active = await User.find({ _id: { $in: notices.map(notice => notice.peerId) }, status: 'active' }).select('_id').lean()
+  const ids = new Set(active.map(peer => String(peer._id)))
+  return notices.filter(notice => ids.has(notice.peerId))
+}
+
+module.exports = createRouter()
+module.exports.createRouter = createRouter
+module.exports.listGameNotices = listGameNotices

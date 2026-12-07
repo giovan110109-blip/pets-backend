@@ -11,6 +11,14 @@ const push = require('../../services/petChatPushService')
 const { HttpError, Response } = require('../../utils/response')
 
 const router = new Router()
+const gomoku = require('./petGomoku')
+const drawGame = require('./petDrawGame')
+async function pendingGames(userId, pairs) {
+  // Do not fail chat delivery if a game collection is temporarily unavailable.
+  const lists = await Promise.allSettled([gomoku.listGameNotices(userId, pairs), drawGame.listGameNotices(userId)])
+  if (lists.some(list => list.status === 'rejected')) return undefined
+  return lists.flatMap(list => list.value).sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt)).slice(0, 20)
+}
 const PAGE_SIZE = 30
 const CHAT_ACTION_WINDOW_MS = 120_000
 const OBJECT_ID = /^[a-f0-9]{24}$/i
@@ -177,7 +185,7 @@ async function pollAll(ctx, next) {
   const receiptIds = new Set(syncIds('receipt'))
   const directIds = [...new Set([...newDirectIds, ...receiptIds])]
   const groupIds = ctx.query.groups === '1' ? syncIds('group') : []
-  const [rows, unreadThreads, reminders, hearts, knocks, confirmations, groupPoll, syncDirect, syncGroups] = await Promise.all([
+  const [rows, unreadThreads, reminders, hearts, knocks, confirmations, groupPoll, syncDirect, syncGroups, gameNotices] = await Promise.all([
     incoming.length ? Messages.find({ $or: incoming, receivedAt: null }).sort({ _id: 1 }).limit(PAGE_SIZE + 1).lean() : [],
     incoming.length ? Messages.aggregate([{ $match: { $or: incoming, readAt: null } }, { $group: { _id: '$thread', count: { $sum: 1 } } }]) : [],
     recentActions('reminder'),
@@ -189,6 +197,7 @@ async function pollAll(ctx, next) {
       _id: { $in: directIds }, thread: { $in: [...scopes.keys()] },
     }).lean() : [],
     groups.syncMessages(user._id, groupIds),
+    ctx.query.gameNotices === '1' ? pendingGames(user._id, pairs) : undefined,
   ])
   const unread = new Map(unreadThreads.map((row) => [row._id, row.count]))
   const view = (row) => toView(row, scopes.get(row.thread))
@@ -200,6 +209,7 @@ async function pollAll(ctx, next) {
     recentHearts: hearts.reverse().map(view),
     recentKnocks: knocks.reverse().map(view),
     recentConfirmations: [...changedReceipts.values()].map(view),
+    ...(gameNotices !== undefined ? { gameNotices } : {}),
     ...(groupPoll ? { mentionsVersion: 1 } : {}),
     ...(sync ? {
       sync: { cursor: sync.cursor, reset: sync.reset, more: sync.more,
@@ -380,7 +390,7 @@ router.get(friendPrefix, petUser, async (ctx) => {
     ctx.query.groups === '1' ? groups.list(userId, directory) : null,
     ctx.query.groups === '1' ? groups.listInvitations(userId, directory) : null,
   ])
-  ctx.body = Response.success({ ...list, interactions: true, friendProfiles: true, personalReminderVersion: 1, roleReminderVersion: 2,
+  ctx.body = Response.success({ ...list, interactions: true, friendProfiles: true, personalReminderVersion: 1, roleReminderVersion: 2, gamesVersion: 1,
     ...(push.isEnabled() ? { pushVersion: 1 } : {}),
     ...(groupList ? { groups: groupList, groupInvitations, mentionsVersion: 1, mentionAllVersion: 1 } : {}) })
 })

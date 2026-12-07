@@ -252,18 +252,18 @@ async function acknowledge(ctx) {
 }
 
 async function send(ctx) {
-  const { clientId, kind, text, preset, reminderId, reminderRole, mentionIds } = ctx.request.body || {}
+  const { clientId, kind, text, preset, reminderId, reminderRole, mentionIds, mentionAll } = ctx.request.body || {}
   if (typeof clientId !== 'string' || !UUID.test(clientId)) throw new HttpError('发送标识无效', 400)
   const roleReminder = kind === 'reminder' && reminderRole !== undefined && quickReminders.isRoleReminder(reminderId)
   if (reminderRole !== undefined && !roleReminder) throw new HttpError('角色提醒无效', 400)
   if (ctx.state.group) {
     if (roleReminder) throw new HttpError('角色提醒仅支持好友私聊', 400)
     if (kind === 'knock') throw new HttpError('敲敲仅支持好友私聊', 400)
-    ctx.body = Response.success(await groups.send(ctx.state.petUser, ctx.state.group, { clientId, kind, text, preset, reminderId, mentionIds }))
+    ctx.body = Response.success(await groups.send(ctx.state.petUser, ctx.state.group, { clientId, kind, text, preset, reminderId, mentionIds, mentionAll }))
     return
   }
   const { thread, sender, user, relationship, surface } = ctx.state.chat
-  if (mentionIds !== undefined) throw new HttpError('@ 成员仅支持群聊', 400)
+  if (mentionIds !== undefined || mentionAll !== undefined) throw new HttpError('@ 成员仅支持群聊', 400)
   if (!friends.canSend(relationship)) throw new HttpError('当前好友关系不可发送消息', 403)
   const identity = { thread, sender, clientId }
   const content = typeof text === 'string' ? text.trim() : ''
@@ -382,7 +382,7 @@ router.get(friendPrefix, petUser, async (ctx) => {
   ])
   ctx.body = Response.success({ ...list, interactions: true, friendProfiles: true, personalReminderVersion: 1, roleReminderVersion: 2,
     ...(push.isEnabled() ? { pushVersion: 1 } : {}),
-    ...(groupList ? { groups: groupList, groupInvitations, mentionsVersion: 1 } : {}) })
+    ...(groupList ? { groups: groupList, groupInvitations, mentionsVersion: 1, mentionAllVersion: 1 } : {}) })
 })
 router.get(friendPrefix + '/profile', petUser, async (ctx) => {
   const userId = ctx.state.petUser._id

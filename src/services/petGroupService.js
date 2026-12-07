@@ -31,6 +31,7 @@ const messageView = (row, userId) => ({
   sender: String(row.senderId) === String(userId) ? 'pet' : 'admin',
   senderId: String(row.senderId), senderName: row.senderName,
   text: row.text, seq: row.seq, createdAt: row.createdAt,
+  ...(row.mentionAll === true ? { mentionAll: true } : {}),
   ...(row.mentionIds?.length ? { mentionIds: row.mentionIds.map(String) } : {}),
 })
 
@@ -278,11 +279,29 @@ async function syncMessages(userId, ids) {
   return records.map((row) => messageView(row, userId))
 }
 
-async function send(user, group, { clientId, kind, text, preset, reminderId, mentionIds = [] }) {
+const allToken = /(?:^|[\s([{，。！？：；、])@全体成员(?=$|[\s)\]}，。！？：；、,.!?;:])/u
+const mentionPair = (senderId, id) => [senderId, id].sort().join(':')
+
+async function allMentionIds(current, senderId) {
+  const others = current.members.map(member => String(member.userId)).filter(id => id !== senderId)
+  if (!others.length) return []
+  const blocked = await Friendship.find({
+    _id: { $in: others.map(id => mentionPair(senderId, id)) }, 'blockedBy.0': { $exists: true },
+  }).select('_id').lean()
+  const excluded = new Set(blocked.map(pair => String(pair._id)))
+  return others.filter(id => !excluded.has(mentionPair(senderId, id))).sort()
+}
+
+async function send(user, group, { clientId, kind, text, preset, reminderId, mentionIds, mentionAll }) {
   if (kind !== 'text' || preset !== undefined || reminderId !== undefined) throw new HttpError('群聊目前只支持文字消息', 400)
   const content = typeof text === 'string' ? text.trim() : ''
   if (!content || content.length > 500) throw new HttpError('消息需要填写 1 到 500 个字符', 400)
   const senderId = String(user._id)
+  const all = mentionAll === true
+  if (mentionAll !== undefined && (!all || mentionIds !== undefined || !allToken.test(content))) {
+    throw new HttpError('请选择「全体成员」进行群聊提及', 400)
+  }
+  if (mentionIds === undefined) mentionIds = []
   if (!Array.isArray(mentionIds) || mentionIds.length > MAX_MENTIONS || new Set(mentionIds).size !== mentionIds.length ||
       mentionIds.some((id) => typeof id !== 'string' || !OBJECT_ID.test(id) || id === senderId)) {
     throw new HttpError('请选择不超过 5 位不同的群成员', 400)
@@ -298,7 +317,7 @@ async function send(user, group, { clientId, kind, text, preset, reminderId, men
   if (!message) {
     if (mentions.some((id) => !memberOf(group, id))) throw new HttpError('被提及的用户已不在群聊', 400)
     if (mentions.length && await Friendship.exists({
-      _id: { $in: mentions.map((id) => [senderId, id].sort().join(':')) }, 'blockedBy.0': { $exists: true },
+      _id: { $in: mentions.map((id) => mentionPair(senderId, id)) }, 'blockedBy.0': { $exists: true },
     })) throw new HttpError('当前关系不可提及该成员', 400)
     if (!await Group.exists(memberScope)) throw new HttpError('群聊不存在或当前账号没有权限', 404)
     await chatRateLimit.reserve({ senderId: String(user._id), conversationId: idFor(group._id), clientId, kind })
@@ -310,10 +329,12 @@ async function send(user, group, { clientId, kind, text, preset, reminderId, men
       throw new HttpError('群聊不存在或当前账号没有权限', 404)
     }
     audience = current.members.map((member) => member.userId)
+    const recipients = all ? await allMentionIds(current, senderId) : mentions
     try {
       message = await Messages.findOneAndUpdate(identity, { $setOnInsert: {
         ...identity, seq: current.lastSeq, text: content,
-        ...(mentions.length ? { mentionIds: mentions } : {}),
+        ...(all ? { mentionAll: true } : {}),
+        ...(recipients.length ? { mentionIds: recipients } : {}),
         senderName: user.nickname || user.username || '桌宠', createdAt: new Date(),
       } }, { new: true, upsert: true }).lean()
     } catch (error) {
@@ -324,7 +345,8 @@ async function send(user, group, { clientId, kind, text, preset, reminderId, men
     if (message.seq <= filter.seq.$gt) throw new HttpError('发送标识已用于上次加入群聊时的消息', 409)
   }
   const priorMentions = (message.mentionIds || []).map(String).sort()
-  if (message.text !== content || priorMentions.length !== mentions.length || mentions.some((id, index) => id !== priorMentions[index])) {
+  if (message.text !== content || (message.mentionAll === true) !== all ||
+      (!all && (priorMentions.length !== mentions.length || mentions.some((id, index) => id !== priorMentions[index])))) {
     throw new HttpError('发送标识已经用于另一条消息', 409)
   }
   if (audience) await require('./petChatPushService').publish(audience, 'group', message._id)

@@ -83,6 +83,7 @@ test('migrated features with isolated Mongo, original-authority contract and act
   await call('/api/admin/pet-overview/users', adminBearer, null, 404)
   const roster = await call('/api/pets/friends?groups=1', alice)
   assert.equal(roster.mentionsVersion, 1)
+  assert.equal(roster.mentionAllVersion, 1)
   assert.equal(roster.pushVersion, 1)
   const fresh = await call('/api/pets/friends', eve)
   const applied = await call('/api/pets/friends/requests', alice, { code: fresh.code })
@@ -129,6 +130,22 @@ test('migrated features with isolated Mongo, original-authority contract and act
   const follow = await call(syncQuery + '&after=' + catchup.sync.cursor, bob)
   assert.deepEqual(follow.sync.messages, [], 'advanced cursor does not fan out the same message again')
   assert.equal(follow.unread, true, 'incremental delivery is not a read receipt')
+  const broadcast = { conversationId:created.conversationId, kind:'text', clientId:randomUUID(),
+    text:'@全体成员 明天见', mentionAll:true }
+  const everybody = await call('/api/pets/chat/messages', alice, broadcast)
+  assert.equal(everybody.mentionAll, true)
+  assert.deepEqual(everybody.mentionIds, [String(b)], 'only current peers, not sender or outsider')
+  assert.equal((await call('/api/pets/chat/messages', alice, broadcast)).id, everybody.id, 'broadcast retry uses saved recipients')
+  await call('/api/pets/chat/messages', alice, { ...broadcast, mentionAll:undefined }, 409)
+  await call('/api/pets/chat/messages', alice, { ...broadcast, mentionIds:[String(b)] }, 400)
+  await call('/api/pets/chat/messages', alice, { ...broadcast, conversationId:'legacy-chat-fixture' }, 400)
+  const mentionPoll = await call('/api/pets/chat/poll?all=1&groups=1', bob)
+  assert.equal(mentionPoll.conversations.find(row=>row.conversationId===created.conversationId).mentionedUnread,true)
+  const mentionRead = await call('/api/pets/chat/ack', bob, {
+    conversationId:created.conversationId, readThrough:everybody.id, includeMentions:true,
+  })
+  assert.equal(mentionRead.mentionedUnread,false)
+
   await call('/api/pets/quick-reminders/active-role', bob, { roleKey:'jingjing', source:'selection' }, 200, 'PUT')
   const choices = await call('/api/pets/quick-reminders?roleActions=1&conversationId=legacy-chat-fixture', alice)
   assert.equal(choices.roleKey, 'jingjing')

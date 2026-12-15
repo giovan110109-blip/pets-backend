@@ -40,14 +40,23 @@ function createRouter({ getUser = getSessionUser, friendProfile = friends.profil
     ctx.body = Response.success({ game })
   })
   router.post('/move', scope, async ctx => {
-    const { userId, user, peer, input } = ctx.state.gomoku
+    const { userId, peer, input } = ctx.state.gomoku
+    // The store publishes a non-chat dirty event to both boards after committing the move.
+    // Only the original invitation belongs in the conversation.
     const game = await gameStore.move(userId, peer, input.gameId, input.version, input.x, input.y)
-    if (game?.status === 'active') await notify?.(user,{peerId:peer},'gomokuTurn',game.id,game.version)
     ctx.body = Response.success({ game })
   })
   router.post('/cancel', scope, async ctx => {
     const { userId, peer, input } = ctx.state.gomoku
     ctx.body = Response.success({ game: await gameStore.cancel(userId, peer, input.gameId) })
+  })
+  router.post('/decline', scope, async ctx => {
+    const { userId, peer, input } = ctx.state.gomoku
+    ctx.body = Response.success({ game: await gameStore.decline(userId, peer, input.gameId) })
+  })
+  router.post('/resign', scope, async ctx => {
+    const { userId, peer, input } = ctx.state.gomoku
+    ctx.body = Response.success({ game: await gameStore.resign(userId, peer, input.gameId, input.version) })
   })
   return router
 }

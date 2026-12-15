@@ -73,6 +73,7 @@ test('real Mongo plus HTTP: private and group rounds, duplicate start races, not
   app.use(runInAuthorityScope)
   app.use(parseBody({json:true}))
   app.use(draw.routes()).use(draw.allowedMethods())
+  app.use(require('../src/routes/modules/petChat').routes())
   const server = app.listen(0,'127.0.0.1')
   await once(server,'listening')
   t.after(()=>new Promise(resolve=>server.close(resolve)))
@@ -96,6 +97,21 @@ test('real Mongo plus HTTP: private and group rounds, duplicate start races, not
   assert.deepEqual(both.map(r=>r.status).sort(),[200,409])
   const direct = both.find(r=>r.status===200).data.game
   assert.equal(direct.term,'猫砂盆')
+  const dm=await require('../src/models/petChatMessage').findOne({thread:'pet-friends:'+pair,kind:'reminder'}).lean()
+  assert.ok(dm?.gameNotice===true,'the normal private reminder is tagged internally')
+  const chatUrl='http://127.0.0.1:'+server.address().port+'/api/pets/chat/messages'
+  const conversationId='pet-friends:'+pair
+  const regular=await fetch(chatUrl,{
+    method:'POST',headers:{Authorization:token(a),'Content-Type':'application/json'},
+    body:JSON.stringify({conversationId,kind:'text',clientId:randomUUID(),text:dm.text,gameNotice:true}),
+  })
+  assert.equal(regular.status,200)
+  assert.equal((await regular.json()).data.gameNotice,undefined)
+  const history=await fetch(chatUrl+'?conversationId='+encodeURIComponent(conversationId),{headers:{Authorization:token(b)}})
+  assert.equal(history.status,200)
+  const directView=(await history.json()).data.messages
+  assert.ok(directView.find(row=>row.id===String(dm._id)&&row.kind==='reminder'&&row.gameNotice===true))
+  assert.ok(directView.find(row=>row.kind==='text'&&row.text===dm.text&&!row.gameNotice))
   assert.equal((await call('?peerId='+a,b)).game.term,undefined)
   assert.ok((await draw.listGameNotices(b)).some(n=>n.gameId===direct.id&&n.peerId===a))
   await call('/reveal',b,{peerId:a,gameId:direct.id},403)
@@ -113,6 +129,7 @@ test('real Mongo plus HTTP: private and group rounds, duplicate start races, not
   const gameHistory=(await groupService.history(b,groupForBob)).messages
   assert.equal(gameHistory.length,1)
   assert.equal(gameHistory[0].kind,'reminder')
+  assert.equal(gameHistory[0].gameNotice,true)
   assert.match(gameHistory[0].text,/你画我猜/)
   assert.ok(!gameHistory[0].text.includes('猫砂盆'))
   const groupPoll=await groupService.poll(c)

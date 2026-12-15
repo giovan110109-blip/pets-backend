@@ -7,7 +7,7 @@ async function reserve({ senderId, recipientId, conversationId, clientId, kind }
   const isText = kind === 'text'
   const scope = isText ? 'text' : 'quick'
   const windowMs = isText ? 10_000 : 5_000
-  const limit = isText ? 12 : 1
+  const limit = isText ? 12 : 3
   const bucketId = isText ? 'text:' + senderId : 'quick:' + senderId + ':' + recipientId
   return reserveBucket({ scope, windowMs, limit, bucketId, keyValue: JSON.stringify([conversationId, clientId]) })
 }

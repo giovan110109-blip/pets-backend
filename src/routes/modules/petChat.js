@@ -42,6 +42,7 @@ const toView = (message, scope) => ({
   kind: message.kind === 'knock' ? 'text' : message.kind,
   text: message.kind === 'knock' ? '敲敲你' : message.text,
   ...(message.kind === 'knock' && scope.surface === 'pet' ? { interaction: 'knock' } : {}),
+  ...(scope.surface === 'pet' && message.kind === 'reminder' && message.gameNotice === true ? { gameNotice: true } : {}),
   ...(scope.surface === 'pet' && ['visit', 'photo'].includes(message.social?.type) ? { social: message.social.type } : {}),
   ...(message.confirmedAt ? { confirmedAt: message.confirmedAt } : {}),
   preset: message.preset,

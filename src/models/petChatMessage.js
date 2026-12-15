@@ -7,6 +7,7 @@ const schema = new mongoose.Schema({
   kind: { type: String, enum: ['text', 'heart', 'reminder', 'knock'], required: true },
   text: String,
   preset: String,
+  gameNotice: Boolean,
   reminderId: String,
   reminderAction: {
     type: new mongoose.Schema({ id: String, roleKey: String, manifestPath: String, motion: String, assetId: String }, { _id: false }),

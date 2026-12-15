@@ -124,13 +124,15 @@ test('Gomoku: a full board without five is a draw', async () => {
 })
 
 test('Gomoku HTTP: require a current friend every read and write, keep the game private', async (t) => {
-  const { store } = state()
+  const { store, notifications } = state()
+  const reminders = []
   const app = new Koa()
   app.use(async (ctx, next) => { try { await next() } catch (error) { ctx.status = error.status || 500; ctx.body = { message: error.message } } })
   app.use(body({ multipart: false }))
   let accepted = true
   const router = createRouter({
     gameStore: store,
+    notify: (...args) => reminders.push(args),
     getUser: async (token) => {
       const id = ({ fixtureA: a, fixtureB: b, fixtureC: outsider })[token]
       if (!id) throw new HttpError('请登录', 401)
@@ -156,10 +158,31 @@ test('Gomoku HTTP: require a current friend every read and write, keep the game 
   const read = await request('?peerId=' + a, 'fixtureB')
   assert.equal(read.status, 200)
   assert.equal((await read.json()).data.game.id, game.id)
+  const firstReply = await request('/move', 'fixtureB', { peerId: a, gameId: game.id, version: 1, x: 8, y: 8 })
+  assert.equal(firstReply.status, 200)
+  const nextMove = await request('/move', 'fixtureA', { peerId: b, gameId: game.id, version: 2, x: 7, y: 8 })
+  assert.equal(nextMove.status, 200)
+  assert.deepEqual(reminders.map(([,target,kind,id])=>[target.peerId,kind,id]), [[b,'gomokuStart',game.id]])
+  const resign = await request('/resign', 'fixtureA', { peerId:b, gameId:game.id, version:3 })
+  assert.equal(resign.status, 200)
+  assert.equal((await resign.json()).data.game.winner, 'white')
+  const opponent = (await (await request('?peerId=' + a, 'fixtureB')).json()).data.game
+  assert.equal(opponent.endReason, 'resigned')
+  assert.equal(opponent.resignedBy, 'black')
+  assert.deepEqual(notifications.map(row=>row.actors), [[a,b],[b,a],[a,b],[a,b]])
+  assert.equal(reminders.length, 1)
+  const invite = (await (await request('/start','fixtureA',{peerId:b,x:5,y:5})).json()).data.game
+  assert.equal((await request('/decline','fixtureA',{peerId:b,gameId:invite.id})).status,403)
+  const responseToInvite = await request('/decline','fixtureB',{peerId:a,gameId:invite.id})
+  assert.equal(responseToInvite.status,200)
+  assert.equal((await responseToInvite.json()).data.game.status,'declined')
+  assert.equal((await (await request('?peerId='+b,'fixtureA')).json()).data.game.status,'declined')
+  assert.equal(reminders.length,2)
   accepted = false
+  assert.equal((await request('/resign', 'fixtureB', { peerId:a, gameId:game.id, version:4 })).status, 404)
   assert.equal((await request('?peerId=' + a, 'fixtureB')).status, 404)
   assert.equal((await request('/move', 'fixtureB', { peerId: a, gameId: game.id, version: 1, x: 8, y: 8 })).status, 404)
-  assert.equal((await store.get(a, b)).version, 1)
+  assert.equal((await store.get(a, b)).version, 2)
 })
 
 test('Gomoku: pending invite can be cancelled or expires; a begun game does neither', async () => {
@@ -186,4 +209,62 @@ test('Gomoku: pending invite can be cancelled or expires; a begun game does neit
   t+=300_000
   assert.equal((await store.get(a,b)).status,'active')
   await assert.rejects(store.cancel(a,b,next.id),{status:409})
+})
+
+test('Gomoku: either player can end an accepted game; stale, repeated or competing writes are fenced', async () => {
+  for (const ender of [a,b]) {
+    const { store, notifications } = state()
+    const started = await store.start(a,b,7,7)
+    assert.equal(started.canResign, false)
+    await assert.rejects(store.resign(a,b,started.id,1),{status:409})
+    await assert.rejects(store.resign(b,a,started.id,1),{status:409})
+    const active = await store.move(b,a,started.id,1,8,8)
+    assert.equal(active.canResign,true)
+    const peer = ender === a ? b : a
+    await assert.rejects(store.resign(ender,peer,active.id,1),{status:409})
+    const ended = await store.resign(ender,peer,active.id,2)
+    assert.equal(ended.status,'won')
+    assert.equal(ended.turn,null)
+    assert.equal(ended.canResign,false)
+    assert.equal(ended.resignedBy,ender === a ? 'black' : 'white')
+    assert.notEqual(ended.winner,ended.resignedBy)
+    assert.equal((await store.get(peer,ender)).endReason,'resigned')
+    assert.deepEqual(await store.resign(ender,peer,active.id,2),ended)
+    await assert.rejects(store.resign(peer,ender,active.id,3),{status:409})
+    await assert.rejects(store.move(a,b,active.id,3,5,5),{status:409})
+    assert.equal(notifications.length,3)
+    assert.notEqual((await store.start(ender,peer,4,4)).id,active.id)
+    await assert.rejects(store.resign(ender,peer,active.id,3),{status:404})
+  }
+  const { store } = state()
+  const game = await store.start(a,b,7,7)
+  await store.move(b,a,game.id,1,8,8)
+  const race = await Promise.allSettled([store.resign(a,b,game.id,2),store.resign(b,a,game.id,2)])
+  assert.equal(race.filter(x=>x.status==='fulfilled').length,1)
+  assert.equal((await store.get(a,b)).version,3)
+})
+
+test('Gomoku: invited player can decline without a loss; both players see the result and can start again', async () => {
+  const {store,notifications}=state()
+  const invite=await store.start(a,b,7,7)
+  assert.equal(invite.invite.canDecline,false)
+  assert.equal((await store.get(b,a)).invite.canDecline,true)
+  await assert.rejects(store.decline(a,b,invite.id),{status:403})
+  const result=await store.decline(b,a,invite.id)
+  assert.equal(result.status,'declined')
+  assert.equal(result.winner,null)
+  assert.equal(result.turn,null)
+  assert.equal(result.invite,undefined)
+  assert.equal((await store.get(a,b)).status,'declined')
+  assert.deepEqual(await store.decline(b,a,invite.id),result)
+  assert.deepEqual(await store.notices(b,[pairKey(a,b)]),[])
+  assert.equal(notifications.length,2)
+  await assert.rejects(store.move(b,a,invite.id,result.version,8,8),{status:409})
+  const rematch=await store.start(a,b,7,7)
+  await store.move(b,a,rematch.id,rematch.version,8,8)
+  await assert.rejects(store.decline(b,a,rematch.id),{status:409})
+  const nextSetup=state()
+  const last=await nextSetup.store.start(a,b,7,7)
+  const actions=await Promise.allSettled([nextSetup.store.decline(b,a,last.id),nextSetup.store.move(b,a,last.id,1,8,8)])
+  assert.equal(actions.filter(x=>x.status==='fulfilled').length,1)
 })

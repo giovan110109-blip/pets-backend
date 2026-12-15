@@ -29,7 +29,7 @@ async function sendGameReminder(actor, target, kind, gameId, version) {
     const identity = {thread:pair.conversationId,sender:String(pair.memberIds[0])===String(actor._id)?'admin':'pet',clientId}
     let row
     try {
-      row = await Messages.findOneAndUpdate(identity,{$setOnInsert:{...identity,kind:'reminder',text,
+      row = await Messages.findOneAndUpdate(identity,{$setOnInsert:{...identity,kind:'reminder',gameNotice:true,text,
         senderName:actor.nickname||actor.username||'桌宠好友',createdAt:new Date()}},{upsert:true,new:true}).lean()
     } catch(error) {
       if(error.code!==11000) throw error

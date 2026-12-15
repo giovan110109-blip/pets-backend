@@ -49,7 +49,9 @@ function view(game, userId, now) {
   return { id: game.gameId, version: game.version, moves: game.moves, turn: expired ? null : game.turn,
     you: playerFor(game, userId), status: expired ? 'expired' : game.status, winner: game.winner,
     winningLine: game.winningLine, updatedAt: game.updatedAt,
-    ...(invite && !expired ? { invite: { ...invite, canCancel: playerFor(game, userId) === 'black' } } : {}),
+    canResign: game.status === 'active' && !invite,
+    ...(game.resignedBy ? { endReason: 'resigned', resignedBy: game.resignedBy } : {}),
+    ...(invite && !expired ? { invite: { ...invite, canCancel: playerFor(game, userId) === 'black', canDecline: playerFor(game, userId) === 'white' } } : {}),
   }
 }
 
@@ -121,22 +123,47 @@ function makeStore(collectionFor, { now = () => new Date(), id = randomUUID, onC
     return committed(next, userId, String(peer))
   }
 
-  async function cancel(user, peer, gameId) {
+  async function closeInvitation(user, peer, gameId, action) {
     if (typeof gameId !== 'string' || !GAME_ID.test(gameId)) throw new HttpError('棋局标识无效', 400)
     const userId = String(user)
     const collection = collectionFor()
     const key = { ...query(userId, peer), gameId }
     const existing = await collection.findOne(key)
     if (!existing) throw new HttpError('棋局不存在或已经换局，请刷新', 404)
-    if (existing.blackId !== userId) throw new HttpError('只有发起人能取消邀请', 403)
+    const declining = action === 'declined'
+    if ((declining ? existing.whiteId : existing.blackId) !== userId) {
+      throw new HttpError(declining ? '只有受邀人能拒绝邀请' : '只有发起人能取消邀请', 403)
+    }
     const at = now()
     const current = view(existing, userId, at)
-    if (['expired', 'cancelled'].includes(current.status)) return current
-    if (!current.invite) throw new HttpError('对局已开始，无法取消邀请', 409)
-    const next = { ...existing, status: 'cancelled', turn: null, version: existing.version + 1, updatedAt: at }
+    if (['expired', 'cancelled', 'declined'].includes(current.status)) return current
+    if (!current.invite) throw new HttpError(declining ? '对局已开始，无法拒绝邀请' : '对局已开始，无法取消邀请', 409)
+    const next = { ...existing, status: action, turn: null, version: existing.version + 1, updatedAt: at }
     if ((await collection.replaceOne({ ...key, version: existing.version, status: 'active', ...notExpired('moves.1', at) }, next)).matchedCount !== 1) {
       throw new HttpError('棋局刚更新，请刷新再试', 409)
     }
+    return committed(next, userId, String(peer))
+  }
+
+  async function resign(user, peer, gameId, version) {
+    if (typeof gameId !== 'string' || !GAME_ID.test(gameId) || !Number.isSafeInteger(version) || version < 1) {
+      throw new HttpError('棋局标识无效', 400)
+    }
+    const userId = String(user)
+    const collection = collectionFor()
+    const key = { ...query(userId, peer), gameId }
+    const existing = await collection.findOne(key)
+    if (!existing) throw new HttpError('棋局不存在或已经换局，请刷新', 404)
+    const player = playerFor(existing, userId)
+    const current = view(existing, userId, now())
+    // A duplicate request after a lost reply returns the same result, without another update.
+    if (existing.status === 'won' && existing.resignedBy === player) return current
+    if (!current.canResign) throw new HttpError('只有进行中的对局才能主动结束', 409)
+    if (existing.version !== version) throw new HttpError('棋局刚更新，请刷新后再确认结束', 409)
+    const next = { ...existing, status: 'won', turn: null, winner: opposite(player),
+      winningLine: [], resignedBy: player, version: version + 1, updatedAt: now() }
+    const result = await collection.replaceOne({ ...key, version, status: 'active', 'moves.1': { $exists: true } }, next)
+    if (result.matchedCount !== 1) throw new HttpError('棋局刚更新，请刷新后再确认结束', 409)
     return committed(next, userId, String(peer))
   }
 
@@ -154,7 +181,10 @@ function makeStore(collectionFor, { now = () => new Date(), id = randomUUID, onC
     }))
   }
 
-  return { get, start, move, cancel, notices }
+  return { get, start, move, resign, notices,
+    cancel: (user,peer,gameId) => closeInvitation(user,peer,gameId,'cancelled'),
+    decline: (user,peer,gameId) => closeInvitation(user,peer,gameId,'declined'),
+  }
 }
 
 module.exports = { lineFor, makeStore, pairKey, peerKey }

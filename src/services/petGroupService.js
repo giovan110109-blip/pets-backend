@@ -31,6 +31,7 @@ const messageView = (row, userId) => ({
   sender: String(row.senderId) === String(userId) ? 'pet' : 'admin',
   senderId: String(row.senderId), senderName: row.senderName,
   text: row.text, seq: row.seq, createdAt: row.createdAt,
+  ...(row.kind === 'reminder' ? { gameNotice: true } : {}),
   ...(row.mentionAll === true ? { mentionAll: true } : {}),
   ...(row.mentionIds?.length ? { mentionIds: row.mentionIds.map(String) } : {}),
 })

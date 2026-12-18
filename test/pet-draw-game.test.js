@@ -45,7 +45,7 @@ test('round views do not leak any hidden answer, other guesses or prior rounds',
 
 test('three distinct attempts finish private rounds and preserve private histories', async t => {
   const { update, toView, TERMS } = draw._test
-  assert.equal(TERMS.length,72)
+  assert.ok(TERMS.length >= 500)
   assert.equal(new Set(TERMS.map(term=>term.id)).size,TERMS.length)
   assert.equal(new Set(TERMS.map(term=>term.label)).size,TERMS.length)
   const owner='a'.repeat(24), guest='b'.repeat(24), another='c'.repeat(24), id='d'.repeat(24)
@@ -69,7 +69,8 @@ test('three distinct attempts finish private rounds and preserve private histori
   }
   push.publish=async()=>{}
   t.after(()=>{Games.findById=realFind; Games.findOneAndUpdate=realUpdate; push.publish=realPublish})
-  const guess = (scope,answer)=>update(scope,{gameId:id,answer},false)
+  const results=[]
+  const guess = (scope,answer)=>update(scope,{gameId:id,answer},false,async (game,text)=>results.push(text))
   let view=await guess(direct(guest),'浴缸')
   assert.equal(view.myAttemptsLeft,2)
   assert.deepEqual(view.myGuesses,[{answer:'浴缸',correct:false}])
@@ -78,6 +79,8 @@ test('three distinct attempts finish private rounds and preserve private histori
   view=await guess(direct(guest),' 浴缸！ ')
   assert.equal(view.myAttemptsLeft,2)
   assert.equal(view.myGuesses.length,1)
+  assert.deepEqual(results,['猜错了，还可以猜 2 次。'])
+  assert.equal(toView(row,direct(owner)).progress,'对方猜错了，还剩 2 次机会')
   await guess(direct(guest),'沙发')
   view=await guess(direct(guest),'桌子')
   assert.equal(view.status,'revealed')
@@ -85,12 +88,18 @@ test('three distinct attempts finish private rounds and preserve private histori
   assert.equal(view.myCanGuess,false)
   assert.deepEqual(view.guesses.map(g=>g.answer),['浴缸','沙发','桌子'])
   assert.equal((await guess(direct(guest),'猫砂盆')).guesses.length,3)
+  assert.equal(results.length,3)
+  assert.match(results.at(-1),/三次机会已用完.*猫砂盆/)
+  row=fresh()
+  await guess(direct(guest),'猫厕所')
+  assert.equal(results.at(-1),'猜对了！答案是「猫砂盆」。')
   row=fresh()
   await guess(direct(guest),'浴缸')
   view=await update(direct(guest),{gameId:id},true)
   assert.equal(view.status,'revealed')
   assert.equal(view.guesses.length,1)
   row=fresh([guest,another])
+  results.length=0
   await assert.rejects(update(group(guest),{gameId:id},true),{status:403})
   for(const word of ['浴缸','沙发','桌子']) view=await guess(group(guest),word)
   assert.equal(view.status,'active')
@@ -99,7 +108,9 @@ test('three distinct attempts finish private rounds and preserve private histori
   assert.equal(toView(row,group(another)).myAttemptsLeft,3)
   assert.deepEqual(toView(row,group(another)).myGuesses,[])
   assert.equal(toView(row,group(another)).term,undefined)
+  assert.deepEqual(results,[])
   view=await guess(group(another),'猫厕所')
+  assert.deepEqual(results,['答案是「猫砂盆」，1/2 人猜对了。\n群友 +3'])
   assert.equal(view.status,'revealed')
   assert.deepEqual(view.guesses.map(g=>g.correct),[false,false,false,true])
 })
@@ -193,6 +204,7 @@ test('real Mongo plus HTTP: private and group rounds, duplicate start races, not
   assert.equal(gameHistory.length,1)
   assert.equal(gameHistory[0].kind,'reminder')
   assert.equal(gameHistory[0].gameNotice,true)
+  assert.equal(gameHistory[0].gameId,round.id)
   assert.match(gameHistory[0].text,/你画我猜/)
   assert.ok(!gameHistory[0].text.includes('猫砂盆'))
   const groupPoll=await groupService.poll(c)
@@ -246,4 +258,13 @@ test('real Mongo plus HTTP: private and group rounds, duplicate start races, not
   const guess=(await call('/guess',c,{groupId,gameId:restarted.id,answer:'浴缸'})).game
   assert.equal(guess.invite,undefined)
   await call('/cancel',a,{groupId,gameId:restarted.id},409)
+})
+
+test('group standings stay hidden until reveal and exclude departed players', () => {
+  const scope={userId:'a',groupId:'g',members:['a','b','c']}
+  const game={drawerId:'a',eligibleIds:['b','c'],guesses:[{userId:'b',correct:true,nickname:'甲'}],
+    correctBy:['b'],status:'active',scores:[{userId:'c',points:2},{userId:'d',points:9}]}
+  assert.equal(draw._test.toView(game,scope).standings,undefined)
+  game.status='revealed'
+  assert.deepEqual(draw._test.toView(game,scope).standings.map(s=>[s.userId,s.points,s.earned]),[['b',3,3],['c',2,0]])
 })

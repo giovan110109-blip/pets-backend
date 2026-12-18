@@ -31,7 +31,7 @@ const messageView = (row, userId) => ({
   sender: String(row.senderId) === String(userId) ? 'pet' : 'admin',
   senderId: String(row.senderId), senderName: row.senderName,
   text: row.text, seq: row.seq, createdAt: row.createdAt,
-  ...(row.kind === 'reminder' ? { gameNotice: true } : {}),
+  ...(row.kind === 'reminder' ? { gameNotice: true, gameId: row.gameId, gameKind: row.gameKind, gameResult: row.gameResult, gameOutcome: row.gameOutcome, gameLeader: row.gameLeader } : {}),
   ...(row.mentionAll === true ? { mentionAll: true } : {}),
   ...(row.mentionIds?.length ? { mentionIds: row.mentionIds.map(String) } : {}),
 })
@@ -293,7 +293,7 @@ async function allMentionIds(current, senderId) {
   return others.filter(id => !excluded.has(mentionPair(senderId, id))).sort()
 }
 
-async function send(user, group, { clientId, kind, text, preset, reminderId, mentionIds, mentionAll }, gameReminder = false) {
+async function send(user, group, { clientId, kind, text, preset, reminderId, mentionIds, mentionAll, gameId, gameKind, gameResult, gameOutcome, gameLeader }, gameReminder = false) {
   if (kind !== (gameReminder ? 'reminder' : 'text') || preset !== undefined || reminderId !== undefined ||
       gameReminder && (mentionIds !== undefined || mentionAll !== undefined)) throw new HttpError('群聊目前只支持文字消息', 400)
   const content = typeof text === 'string' ? text.trim() : ''
@@ -335,7 +335,7 @@ async function send(user, group, { clientId, kind, text, preset, reminderId, men
     try {
       message = await Messages.findOneAndUpdate(identity, { $setOnInsert: {
         ...identity, seq: current.lastSeq, text: content,
-        ...(gameReminder ? {kind:'reminder'} : {}),
+        ...(gameReminder ? {kind:'reminder',gameId,gameKind,gameResult,gameOutcome,gameLeader} : {}),
         ...(all ? { mentionAll: true } : {}),
         ...(recipients.length ? { mentionIds: recipients } : {}),
         senderName: user.nickname || user.username || '桌宠', createdAt: new Date(),

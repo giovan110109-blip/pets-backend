@@ -34,17 +34,24 @@ function createRouter({ getUser = getSessionUser, friendProfile = friends.profil
   })
   router.post('/start', scope, async ctx => {
     const { userId, user, peer, input } = ctx.state.gomoku
-    const game = await gameStore.start(userId, peer, input.x, input.y)
+    const game = await gameStore.start(userId, peer, input.x, input.y, input.guestFirst === true)
     // A duplicate start only retries delivery of the same reminder, not a new row.
-    if (game?.version === 1 && game.you === 'black' && game.status === 'active') await notify?.(user,{peerId:peer},'gomokuStart',game.id,game.version)
-    ctx.body = Response.success({ game })
+    const gameMessage = game?.version === 1 && game.invite?.canCancel && game.status === 'active'
+      ? await notify?.(user,{peerId:peer},'gomokuStart',game.id,game.version) : undefined
+    ctx.body = Response.success({ game, gameMessage })
   })
+  async function finish({user,peer}, game) {
+    if (game.status !== 'won' && game.status !== 'draw') return
+    const outcome = game.status === 'draw' ? 'tie' : game.winner === game.you ? 'sender' : 'peer'
+    const winner = game.winner === 'black' ? '黑棋' : '白棋'
+    const reason = game.endReason === 'resigned' ? '认输结束' : '五子连线'
+    const result = outcome === 'tie' ? '五子棋平局' : `五子棋 · ${winner}获胜 · ${reason}`
+    return notify?.(user,{peerId:peer},'gomokuResult',game.id,game.version,`${result} · 共 ${game.moves.length} 手`,outcome)
+  }
   router.post('/move', scope, async ctx => {
     const { userId, peer, input } = ctx.state.gomoku
-    // The store publishes a non-chat dirty event to both boards after committing the move.
-    // Only the original invitation belongs in the conversation.
     const game = await gameStore.move(userId, peer, input.gameId, input.version, input.x, input.y)
-    ctx.body = Response.success({ game })
+    ctx.body = Response.success({ game, gameMessage:await finish(ctx.state.gomoku,game) })
   })
   router.post('/cancel', scope, async ctx => {
     const { userId, peer, input } = ctx.state.gomoku
@@ -56,7 +63,8 @@ function createRouter({ getUser = getSessionUser, friendProfile = friends.profil
   })
   router.post('/resign', scope, async ctx => {
     const { userId, peer, input } = ctx.state.gomoku
-    ctx.body = Response.success({ game: await gameStore.resign(userId, peer, input.gameId, input.version) })
+    const game = await gameStore.resign(userId, peer, input.gameId, input.version)
+    ctx.body = Response.success({ game, gameMessage:await finish(ctx.state.gomoku,game) })
   })
   return router
 }

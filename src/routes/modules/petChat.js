@@ -42,7 +42,7 @@ const toView = (message, scope, replied) => ({
   kind: ['knock', 'football'].includes(message.kind) ? 'text' : message.kind,
   text: message.kind === 'knock' ? '敲敲你' : message.text,
   ...(message.kind === 'knock' && scope.surface === 'pet' ? { interaction: 'knock' } : {}),
-  ...(scope.surface === 'pet' && message.kind === 'reminder' && message.gameNotice === true ? { gameNotice: true } : {}),
+  ...(scope.surface === 'pet' && message.kind === 'reminder' && message.gameNotice === true ? { gameNotice: true, gameId: message.gameId, gameKind: message.gameKind, gameResult: message.gameResult, gameOutcome: message.gameOutcome } : {}),
   ...(message.kind === 'football' && scope.surface === 'pet' ? {
     interaction: 'football', ...(message.sender !== scope.sender && replied ? { footballReplied: replied.has(String(message._id)) } : {}),
     ...(message.footballReplyTo ? { footballReplyTo: String(message.footballReplyTo) } : {}),
@@ -222,6 +222,8 @@ async function pollAll(ctx, next) {
     groups.syncMessages(user._id, groupIds),
     ctx.query.gameNotices === '1' ? pendingGames(user._id, pairs) : undefined,
   ])
+  const drawProgress = ctx.query.drawProgress === '1' && groupPoll?.conversations?.length
+    ? await drawGame.groupProgress(user._id,groupPoll.conversations).catch(() => undefined) : undefined
   const unread = new Map(unreadThreads.map((row) => [row._id, row.count]))
   const replied = await footballReplies([...rows.slice(0, PAGE_SIZE), ...syncDirect], (row) => scopes.get(row.thread))
   const view = (row) => toView(row, scopes.get(row.thread), replied)
@@ -233,6 +235,7 @@ async function pollAll(ctx, next) {
     recentHearts: hearts.reverse().map(view),
     recentKnocks: knocks.reverse().map(view),
     recentConfirmations: [...changedReceipts.values()].map(view),
+    ...(drawProgress ? {drawProgress} : {}),
     ...(gameNotices !== undefined ? { gameNotices } : {}),
     ...(groupPoll ? { mentionsVersion: 1 } : {}),
     ...(sync ? {
@@ -427,7 +430,7 @@ router.get(friendPrefix, petUser, async (ctx) => {
     ctx.query.groups === '1' ? groups.list(userId, directory) : null,
     ctx.query.groups === '1' ? groups.listInvitations(userId, directory) : null,
   ])
-  ctx.body = Response.success({ ...list, interactions: true, friendProfiles: true, personalReminderVersion: 1, roleReminderVersion: 2, gamesVersion: 1, footballVersion: 1,
+  ctx.body = Response.success({ ...list, interactions: true, friendProfiles: true, personalReminderVersion: 1, roleReminderVersion: 2, gamesVersion: 1, gameInviteVersion: 1, footballVersion: 1,
     ...(push.isEnabled() ? { pushVersion: 1 } : {}),
     ...(groupList ? { groups: groupList, groupInvitations, mentionsVersion: 1, mentionAllVersion: 1 } : {}) })
 })

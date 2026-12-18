@@ -9,6 +9,7 @@ const schema = new mongoose.Schema({
   termId: { type: String, required: true },
   strokes: { type: [mongoose.Schema.Types.Mixed], required: true },
   eligibleIds: { type: [String], required: true },
+  scores: { type: [mongoose.Schema.Types.Mixed], default: [] },
   guesses: { type: [mongoose.Schema.Types.Mixed], default: [] },
   correctBy: { type: [String], default: [] },
   version: { type: Number, required: true },

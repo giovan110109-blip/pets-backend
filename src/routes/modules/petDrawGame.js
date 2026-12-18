@@ -89,6 +89,7 @@ const TERMS = Object.freeze([
   { id: 'crescent', label: '弯月', alternatives: ['月牙','月亮'] },
   { id: 'lightning', label: '闪电', alternatives: [] },
   { id: 'snowflake', label: '雪花', alternatives: [] },
+  ...require('../../services/petDrawTerms'),
 ])
 const termById = new Map(TERMS.map(t => [t.id,t]))
 const MAX_ATTEMPTS_PER_USER = 3
@@ -167,6 +168,20 @@ function roundStatus(game,scope,now) {
   return game.status === 'active' && settled(game,eligibleMembers(game,scope)) ? 'revealed' : game.status
 }
 
+// Carry one total per current member. Only a revealed round contributes points.
+function standings(game, scope) {
+  const totals = new Map((game.scores || []).filter(r => scope.members.includes(r.userId)).map(r => [r.userId,{...r,earned:0}]))
+  const eligible = eligibleMembers(game,scope)
+  let rank = 0
+  for (const guess of game.guesses) {
+    if (!guess.correct || !eligible.includes(guess.userId)) continue
+    const {userId,nickname} = guess
+    const earned = Math.max(1,3-rank++)
+    totals.set(userId,{userId,nickname,earned,points:(totals.get(userId)?.points || 0)+earned})
+  }
+  return [...totals.values()].sort((a,b) => b.points-a.points || b.earned-a.earned)
+}
+
 function toView(game, scope, myResult, now) {
   if (!game || !participates(game,scope)) return null
   const eligible = eligibleMembers(game,scope)
@@ -191,9 +206,11 @@ function toView(game, scope, myResult, now) {
     eligibleCount:eligible.length, updatedAt:game.updatedAt,
     ...(invite && status === 'active' ? { invite:{ ...invite, canCancel:game.drawerId === scope.userId } } : {}),
   }
+  if (view.isDrawer && status === 'active' && game.guesses.length) view.progress = progressText(game)
   if (myResult || mine) view.myResult = myResult || (mine.correct ? 'correct' : 'wrong')
   if (!closed && (game.drawerId === scope.userId || status === 'revealed')) view.term = termById.get(game.termId)?.label
-  if (status === 'revealed') view.guesses = game.guesses.filter(g => eligible.includes(g.userId)).map(({userId,answer,correct})=>({userId,answer,correct}))
+  if (status === 'revealed' && scope.groupId) view.standings = standings(game,scope)
+  if (status === 'revealed') view.guesses = game.guesses.filter(g => eligible.includes(g.userId)).map(({userId,answer,correct,nickname})=>({userId,answer,correct,...(nickname ? {nickname} : {})}))
   return view
 }
 
@@ -226,7 +243,11 @@ async function start(scope, body) {
   if (existing && roundStatus(existing,scope) === 'active' && scope.members.includes(existing.drawerId)) throw conflict('还有一局没揭晓，请先完成这一局')
   const eligibleIds = await allowedPlayers(scope)
   if (!eligibleIds.length) throw invalid('至少需要一位可以参与的好友')
+  const scores = !scope.groupId || !existing ? [] : roundStatus(existing,scope) === 'revealed'
+    ? standings(existing,scope).map(({userId,nickname,points}) => ({userId,nickname,points}))
+    : (existing.scores || []).filter(r => scope.members.includes(r.userId))
   const patch = {
+    scores,
     gameId:randomBytes(12).toString('hex'), ...(scope.peerIds ? {peerIds:scope.peerIds} : {groupId:scope.groupId}),
     drawerId:scope.userId, termId:term.id, strokes, eligibleIds, guesses:[], correctBy:[],
     version:(existing?.version ?? 0)+1, status:'active', updatedAt:new Date(),
@@ -245,7 +266,41 @@ async function start(scope, body) {
 }
 
 const normalizedAnswer = value => value.normalize('NFKC').toLowerCase().replace(/[\p{White_Space}\p{Punctuation}]/gu,'')
-async function update(scope, body, reveal) {
+function resultCard(view, group, reveal) {
+  const ended = view.status === 'revealed'
+  if (group) {
+    if (!ended) return
+    const winners = view.guesses.filter(g => g.correct)
+    const names = winners.map(g => [...(g.nickname || '群友')].slice(0,8).join(''))
+    const points = names.map((name,index) => `${name} +${Math.max(1,3-index)}`).join('、')
+    return {outcome:'group',leader:names[0],text:`答案是「${view.term}」，${view.correctCount}/${view.eligibleCount} 人猜对了。` + (points ? '\n' + points : '')}
+  }
+  if (reveal) return {outcome:'closed',text:`提前揭晓，答案是「${view.term}」。`}
+  if (view.myResult === 'correct') return {outcome:'sender',text:`猜对了！答案是「${view.term}」。`}
+  return ended ? {outcome:'peer',text:`猜错了，三次机会已用完。答案是「${view.term}」。`}
+    : {outcome:'miss',text:`猜错了，还可以猜 ${view.myAttemptsLeft} 次。`}
+}
+
+function progressText(row) {
+  const last = row.guesses.at(-1)
+  const left = attemptsLeft(guessesFor(row,last.userId).length)
+  const outcome = last.correct ? '猜对了' : left ? `猜错了，还剩 ${left} 次机会` : '猜错了，机会已用完'
+  return (last.nickname || '对方') + outcome
+}
+
+// Only the drawer receives live group progress. The group gets one summary on reveal.
+async function groupProgress(userId, conversations) {
+  const keys = conversations.map(c => 'group:' + c.conversationId.slice(groups.PREFIX.length))
+  const rows = await Games.find({_id:{$in:keys},drawerId:String(userId),status:'active',
+    'guesses.0':{$exists:true},updatedAt:{$gte:new Date(Date.now()-120000)}})
+    .select('gameId groupId version updatedAt guesses.userId guesses.nickname guesses.correct correctBy eligibleIds').limit(20).lean()
+  return rows.map(row => {
+    return {id:row.gameId,gameId:row.gameId,version:row.version,conversationId:groups.PREFIX+row.groupId,
+      createdAt:row.updatedAt,text:`${progressText(row)} · ${row.correctBy.length}/${row.eligibleIds.length} 人猜中`}
+  })
+}
+
+async function update(scope, body, reveal, notify) {
   const gameId = validGameId(body)
   let answer, normalized
   if (!reveal) {
@@ -272,17 +327,19 @@ async function update(scope, body, reveal) {
       const correct = [t.label,...t.alternatives].some(a => normalizedAnswer(a) === normalized)
       const correctBy = correct ? [...existing.correctBy,scope.userId] : existing.correctBy
       myResult = correct ? 'correct' : 'wrong'
-      const guesses = [...existing.guesses,{userId:scope.userId,answer,correct}]
+      const guesses = [...existing.guesses,{userId:scope.userId,answer,correct,...(scope.nickname ? {nickname:scope.nickname} : {})}]
       fields = { correctBy, guesses,
         status:settled({correctBy,guesses},eligibleMembers(existing,scope)) ? 'revealed' : 'active' }
     }
     const changed = await Games.findOneAndUpdate({_id:scope.key,gameId,version:existing.version,status:'active',...notExpired('guesses.0',at)},
       {$set:{...fields,updatedAt:at},$inc:{version:1}},{new:true}).lean()
     if (changed) {
-      // Wrong guesses update only the guesser's result; do not wake the whole group.
+      const view = toView(changed,scope,myResult)
+      const card = resultCard(view,scope.groupId,reveal)
+      if (card && notify) await notify(changed,card.text,card.outcome,card.leader)
       if (reveal || changed.status === 'revealed') await publish(scope,changed, [changed.drawerId,...eligibleMembers(changed,scope)].filter(id=>scope.members.includes(id)))
-      else if (myResult === 'correct' && scope.members.includes(changed.drawerId)) await publish(scope,changed,[changed.drawerId])
-      return toView(changed,scope,myResult)
+      else if (scope.members.includes(changed.drawerId)) await publish(scope,changed,[changed.drawerId])
+      return view
     }
   }
   throw conflict('画局正在更新，请再试一次')
@@ -305,7 +362,7 @@ async function cancel(scope, body) {
 }
 
 router.get('/terms',auth,async ctx => {
-  ctx.body = Response.success({terms:TERMS.map(({id,label})=>({id,label}))})
+  ctx.body = Response.success({terms:TERMS.map(({id,label,category})=>({id,label,category:category || '经典'}))})
 })
 router.get('/',auth,async ctx => {
   const scope = await scopeFor(ctx.state.drawUser,ctx.query)
@@ -316,13 +373,20 @@ router.post('/start',auth,async ctx => {
   const scope = await scopeFor(ctx.state.drawUser,body)
   const game = await start(scope,body)
   const target = scope.groupId ? {groupId:scope.groupId} : {peerId:scope.peerIds.find(id=>id!==scope.userId)}
-  await sendGameReminder(ctx.state.drawActor,target,'draw',game.gameId,game.version)
-  ctx.body = Response.success({game:toView(game,scope)})
+  const gameMessage = await sendGameReminder(ctx.state.drawActor,target,'draw',game.gameId,game.version)
+  ctx.body = Response.success({game:toView(game,scope),gameMessage})
 })
 for (const [path,reveal] of [['/guess',false],['/reveal',true]]) router.post(path,auth,async ctx => {
   const body = ctx.request.body
   const scope = await scopeFor(ctx.state.drawUser,body)
-  ctx.body = Response.success({game:await update(scope,body,reveal)})
+  if (scope.groupId) scope.nickname = ctx.state.drawActor.nickname || '群友'
+  const target = scope.groupId ? {groupId:scope.groupId} : {peerId:scope.peerIds.find(id=>id!==scope.userId)}
+  let gameMessage
+  const notify = async (game,text,outcome,leader) => {
+    gameMessage = await sendGameReminder(ctx.state.drawActor,target,'drawResult',game.gameId,game.version,text,outcome,leader)
+  }
+  const game = await update(scope,body,reveal,notify)
+  ctx.body = Response.success({game,gameMessage})
 })
 
 router.post('/cancel',auth,async ctx => {
@@ -358,10 +422,11 @@ async function listGameNotices(userId) {
       (memberGroups.has(row.groupId) ? {groupId:groups.PREFIX+row.groupId} : null) :
       (peerId && activeIds.has(peerId) && friendPairs.has(row.peerIds.join(':')) ? {peerId} : null)
     if (!target) return []
-    return [{kind:'draw',...target,gameId:row.gameId,version:row.version,updatedAt:row.updatedAt}]
+    return [{kind:'draw',event:'guess',...target,gameId:row.gameId,version:row.version,updatedAt:row.updatedAt}]
   })
 }
 
 module.exports = router
+module.exports.groupProgress = groupProgress
 module.exports.listGameNotices = listGameNotices
 module.exports._test = {normalizeStrokes, normalizedAnswer, toView, update, TERMS}

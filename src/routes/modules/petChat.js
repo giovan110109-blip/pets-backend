@@ -123,7 +123,7 @@ async function history(ctx) {
   const [rows, users, firstUnread] = await Promise.all([
     Messages.find(query).sort({ _id: -1 }).limit(PAGE_SIZE + 1).lean(),
     before ? [] : User.find({ _id: { $in: relationship.memberIds } }).select('username nickname avatar').lean(),
-    before || scope.surface!=='pet' ? null : Messages.findOne({...incomingFor(scope),readAt:null,recalledAt:null}).sort({_id:1}).select('_id').lean(),
+    before || scope.surface!=='pet' ? null : Messages.findOne({...incomingFor(scope),readAt:null,recalledAt:null,$expr:unreadSummary.ordinary(false)}).sort({_id:1}).select('_id').lean(),
   ])
   const replied = await footballReplies(rows.slice(0, PAGE_SIZE), () => scope)
   const data = { messages: rows.slice(0, PAGE_SIZE).reverse().map((row) => toView(row, scope, replied)), more: rows.length > PAGE_SIZE }
@@ -139,6 +139,7 @@ async function history(ctx) {
       }
     }
     data.participants = participants
+    if(scope.surface==='pet') data.exactRead=true
     if(firstUnread) data.firstUnread=String(firstUnread._id)
   }
   ctx.body = Response.success(data)
@@ -159,7 +160,7 @@ async function poll(ctx) {
   const canInteract = scope.surface === 'pet' && friends.canSend(scope.relationship)
   const [rows, unread, reminders, hearts, knocks, confirmations] = await Promise.all([
     Messages.find({ ...incoming, receivedAt: null }).sort({ _id: 1 }).limit(PAGE_SIZE + 1).lean(),
-    Messages.exists({ ...incoming, readAt: null }),
+    Messages.exists({ ...incoming, readAt: null, recalledAt: null }),
     recentActions('reminder'),
     recentActions('heart'),
     recentActions('knock'),
@@ -217,7 +218,7 @@ async function pollAll(ctx, next) {
   const groupIds = ctx.query.groups === '1' ? [...new Set([...syncIds('group'),...syncIds('recallGroup')])] : []
   const [rows, unreadThreads, reminders, hearts, knocks, confirmations, groupPoll, syncDirect, syncGroups, gameNotices] = await Promise.all([
     incoming.length ? Messages.find({ $or: incoming, receivedAt: null }).sort({ _id: 1 }).limit(PAGE_SIZE + 1).lean() : [],
-    incoming.length ? Messages.aggregate([{ $match: { $or: incoming, readAt: null } }, { $group: { _id: '$thread', count: { $sum: 1 }, ...unreadSummary.fields(false) } }]) : [],
+    incoming.length ? Messages.aggregate([{ $match: { $or: incoming, readAt: null, recalledAt: null } }, { $group: { _id: '$thread', count: { $sum: 1 }, ...unreadSummary.fields(false) } }]) : [],
     recentActions('reminder'),
     recentActions('heart'),
     recentActions('knock'),
@@ -268,15 +269,20 @@ async function pollAll(ctx, next) {
 }
 
 async function acknowledge(ctx) {
-  const { received = [], readThrough } = ctx.request.body || {}
+  const { received = [], readThrough, readIds } = ctx.request.body || {}
+  if (readIds !== undefined && (readThrough !== undefined || !Array.isArray(readIds) || !readIds.length ||
+      readIds.length > PAGE_SIZE || readIds.some(id => typeof id !== 'string' || !OBJECT_ID.test(id)))) {
+    throw new HttpError('消息位置无效', 400)
+  }
+  const signal = readThrough || readIds?.[0]
   if (!Array.isArray(received) || received.length > PAGE_SIZE || received.some((id) => typeof id !== 'string' || !OBJECT_ID.test(id)) ||
     (readThrough !== undefined && (typeof readThrough !== 'string' || !OBJECT_ID.test(readThrough)))) {
     throw new HttpError('消息位置无效', 400)
   }
   if (ctx.state.group) {
-    const read = await groups.acknowledge(ctx.state.petUser._id, ctx.state.group, { received, readThrough, includeMentions: ctx.request.body?.includeMentions === true })
-    if (readThrough && ctx.request.body?.syncRead === true) await push.publish([ctx.state.petUser._id], 'dirty', readThrough)
-    ctx.body = Response.success(read)
+    const read = await groups.acknowledge(ctx.state.petUser._id, ctx.state.group, { received, readThrough, readIds, includeMentions: ctx.request.body?.includeMentions === true })
+    if (signal && ctx.request.body?.syncRead === true) await push.publish([ctx.state.petUser._id], 'dirty', signal)
+    ctx.body = Response.success(readIds ? {...read,exactRead:true} : read)
     return
   }
   const incoming = incomingFor(ctx.state.chat)
@@ -284,17 +290,17 @@ async function acknowledge(ctx) {
   if (readThrough && !await Messages.exists({ ...incoming, _id: readThrough })) throw new HttpError('消息不存在', 404)
   await Promise.all([
     received.length && Messages.updateMany({ ...incoming, _id: { $in: received }, receivedAt: null }, { $set: { receivedAt: now } }),
-    readThrough && Messages.updateMany({ ...incoming, _id: { $lte: readThrough }, readAt: null }, { $set: { readAt: now } }),
+    signal && Messages.updateMany({ ...incoming, _id: readIds ? { $in: readIds } : { $lte: readThrough }, readAt: null, recalledAt: null }, { $set: { readAt: now } }),
   ])
-  if (readThrough && ctx.request.body?.syncRead === true) await push.publish([ctx.state.chat.user._id], 'dirty', readThrough)
+  if (signal && ctx.request.body?.syncRead === true) await push.publish([ctx.state.chat.user._id], 'dirty', signal)
   if (ctx.state.chat.surface === 'pet' && ctx.request.body?.conversationId !== undefined) {
-    const [summary] = await Messages.aggregate([{ $match: { ...incoming, readAt: null } },
+    const [summary] = await Messages.aggregate([{ $match: { ...incoming, readAt: null, recalledAt: null } },
       { $group: { _id: null, count: { $sum: 1 }, ...unreadSummary.fields(false) } }])
     const unreadCount = summary?.count || 0
-    ctx.body = Response.success({ unread: unreadCount > 0, unreadCount, ...unreadSummary.view(summary) })
+    ctx.body = Response.success({ ...(readIds ? {exactRead:true} : {}), unread: unreadCount > 0, unreadCount, ...unreadSummary.view(summary) })
     return
   }
-  ctx.body = Response.success({ unread: Boolean(await Messages.exists({ ...incoming, readAt: null })) })
+  ctx.body = Response.success({ ...(readIds ? {exactRead:true} : {}), unread: Boolean(await Messages.exists({ ...incoming, readAt: null, recalledAt: null })) })
 }
 
 // Exact lookup by the authenticated sender and scoped thread. Retrying an unknown

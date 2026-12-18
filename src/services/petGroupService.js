@@ -300,9 +300,9 @@ async function history(userId, group, before) {
   }
   const [rows,firstUnread]=await Promise.all([
     Messages.find(filter).sort({seq:-1}).limit(PAGE_SIZE+1).lean(),
-    before?null:Messages.findOne({...filter,senderId:{$ne:userId},readBy:{$ne:userId},recalledAt:null}).sort({seq:1}).select('_id').lean()
+    before?null:Messages.findOne({...filter,senderId:{$ne:userId},readBy:{$ne:userId},recalledAt:null,$expr:unreadSummary.ordinary(true)}).sort({seq:1}).select('_id').lean()
   ])
-  return {messages:rows.slice(0,PAGE_SIZE).reverse().map(row=>messageView(row,userId)),more:rows.length>PAGE_SIZE,
+  return {exactRead:true,messages:rows.slice(0,PAGE_SIZE).reverse().map(row=>messageView(row,userId)),more:rows.length>PAGE_SIZE,
     ...(firstUnread?{firstUnread:String(firstUnread._id)}:{})}
 
 }
@@ -397,7 +397,7 @@ async function send(user, group, { clientId, kind, text, preset, reminderId, men
 
 const unreadMention = (userId) => ({ $max: { $in: [new Types.ObjectId(String(userId)), { $ifNull: ['$mentionIds', []] }] } })
 
-async function acknowledge(userId, group, { received, readThrough, includeMentions }) {
+async function acknowledge(userId, group, { received, readThrough, readIds, includeMentions }) {
   const filter = visibility(group, userId)
   const incoming = { ...filter, senderId: { $ne: userId } }
   const cursor = readThrough ? await Messages.findOne({ ...filter, _id: readThrough }).select('seq').lean() : null
@@ -405,9 +405,10 @@ async function acknowledge(userId, group, { received, readThrough, includeMentio
   // 按可见序列写每个用户的独立读/送达记号。并发晚落库的旧序列不会被一起误标为已读。
   await Promise.all([
     received.length && Messages.updateMany({ ...incoming, _id: { $in: received }, receivedBy: { $ne: userId } }, { $addToSet: { receivedBy: userId } }),
+    readIds && Messages.updateMany({ ...incoming, _id: { $in: readIds }, readBy: { $ne: userId } }, { $addToSet: { readBy: userId } }),
     cursor && Messages.updateMany({ ...incoming, seq: { ...filter.seq, $lte: cursor.seq }, readBy: { $ne: userId } }, { $addToSet: { readBy: userId } }),
   ])
-  const unreadQuery = { ...incoming, readBy: { $ne: userId } }
+  const unreadQuery = { ...incoming, recalledAt: null, readBy: { $ne: userId } }
   if (includeMentions) {
     const [summary] = await Messages.aggregate([{ $match: unreadQuery }, {
       $group: { _id: null, unreadCount: { $sum: 1 }, mentionedUnread: unreadMention(userId), ...unreadSummary.fields(true) },
@@ -425,7 +426,7 @@ async function poll(userId) {
   const filters = groups.map((group) => visibility(group, userId))
   const recipientId = new Types.ObjectId(String(userId))
   const scope = { $or: filters, senderId: { $ne: recipientId } }
-  const unreadQuery = { ...scope, readBy: scope.senderId }
+  const unreadQuery = { ...scope, recalledAt: null, readBy: scope.senderId }
   const [rows, unread, latest] = await Promise.all([
     Messages.find({ ...scope, receivedBy: scope.senderId }).sort({ _id: 1 }).limit(PAGE_SIZE + 1).lean(),
     Messages.aggregate([{ $match: unreadQuery }, { $group: { _id: '$groupId', count: { $sum: 1 },

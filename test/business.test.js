@@ -124,6 +124,18 @@ test('migrated features with isolated Mongo, original-authority contract and act
   // Turns are signaled by gameNotices below, not persisted as chat bubbles.
   assert.equal(gameMessages.filter(row=>row.kind==='reminder'&&row.text.includes('五子棋轮到你了')).length,0)
   assert.ok(!gameMessages.some(row=>row.text.includes('猫砂盆')))
+  const directHistory = () => call('/api/pets/chat/messages?conversationId='+opponentThread,eve)
+  const sendMixed = text => call('/api/pets/chat/messages',alice,{conversationId:opponentThread,kind:'text',clientId:randomUUID(),text})
+  const earlier = await sendMixed('游戏后的第一条')
+  const later = await sendMixed('跳转的目标')
+  const mixed = await directHistory()
+  assert.equal(mixed.exactRead,true)
+  assert.equal(mixed.firstUnread,earlier.id)
+  const result = await call('/api/pets/chat/ack',eve,{conversationId:opponentThread,readIds:[later.id],syncRead:true})
+  assert.equal(result.ordinaryUnreadCount,1)
+  assert.equal((await directHistory()).firstUnread,earlier.id)
+  await call('/api/pets/chat/ack',eve,{conversationId:opponentThread,readIds:[earlier.id]})
+  assert.equal((await directHistory()).firstUnread,undefined)
   const answered=await call(gameBase+'draw/guess',eve,{peerId:String(a),gameId:drawing.id,answer:'猫砂盆'})
   assert.equal(answered.game.status,'revealed')
   const nextPoll = await call('/api/pets/chat/poll?all=1&gameNotices=1', eve)
@@ -183,6 +195,17 @@ test('migrated features with isolated Mongo, original-authority contract and act
   await call('/api/pets/chat/messages', alice, { ...broadcast, conversationId:'legacy-chat-fixture' }, 400)
   const mentionPoll = await call('/api/pets/chat/poll?all=1&groups=1', bob)
   assert.equal(mentionPoll.conversations.find(row=>row.conversationId===created.conversationId).mentionedUnread,true)
+  // Reading the later mention must leave earlier unseen messages intact.
+  const exact = {conversationId:created.conversationId, readIds:[everybody.id], includeMentions:true}
+  const partial = await call('/api/pets/chat/ack', bob, exact)
+  assert.equal(partial.exactRead, true)
+  assert.equal(partial.mentionedUnread, false)
+  assert.equal(partial.ordinaryUnreadCount, 2)
+  assert.equal((await call('/api/pets/chat/ack', bob, exact)).ordinaryUnreadCount, 2)
+  assert.equal((await call('/api/pets/chat/messages?conversationId='+created.conversationId,bob)).firstUnread,sent.id)
+  await call('/api/pets/chat/ack',bob,{...exact,readThrough:everybody.id},400)
+  await call('/api/pets/chat/ack',bob,{...exact,readIds:Array(31).fill(sent.id)},400)
+  await call('/api/pets/chat/ack',eve,exact,404)
   const mentionRead = await call('/api/pets/chat/ack', bob, {
     conversationId:created.conversationId, readThrough:everybody.id, includeMentions:true,
   })

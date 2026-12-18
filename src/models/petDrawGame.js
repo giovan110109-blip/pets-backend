@@ -5,6 +5,8 @@ const schema = new mongoose.Schema({
   gameId: { type: String, required: true },
   peerIds: { type: [String], default: undefined },
   groupId: String,
+  directScope: String,
+  sendHash: String,
   drawerId: { type: String, required: true },
   contestId: String,
   contestHistory: { type: [mongoose.Schema.Types.Mixed], default: undefined },
@@ -29,6 +31,7 @@ const schema = new mongoose.Schema({
   updatedAt: { type: Date, required: true },
 }, { versionKey: false })
 
+schema.index({directScope:-1,gameId:-1},{partialFilterExpression:{directScope:{$type:'string'}}})
 schema.index({ eligibleIds: 1, status: 1, updatedAt: -1 })
 schema.index({ 'pendingResults.audience':1 },{ sparse:true })
 module.exports = mongoose.model('PetDrawGame', schema)

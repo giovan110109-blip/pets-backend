@@ -1,5 +1,6 @@
 const Router = require('@koa/router')
-const { randomBytes } = require('node:crypto')
+const { Types: { ObjectId } } = require('mongoose')
+const { randomBytes,createHash } = require('node:crypto')
 const { HttpError, Response } = require('../../utils/response')
 const { getSessionUser, assertProductAccess } = require('../../services/petAccountService')
 const friends = require('../../services/petFriendService')
@@ -100,7 +101,7 @@ function settled(game, eligible) {
     game.correctBy.includes(id) || attemptsLeft(guessesFor(game,id).length) === 0)
 }
 function roundStatus(game,scope,now) {
-  if (invitation(game,waiting(game),now)?.remainingMs === 0) return 'expired'
+  if (!game.directScope && invitation(game,waiting(game),now)?.remainingMs === 0) return 'expired'
   // 旧版留下的进行中记录也遵守三次上限，下一局可直接替换。
   return game.status === 'active' && settled(game,eligibleMembers(game,scope)) ? 'revealed' : game.status
 }
@@ -127,7 +128,7 @@ function toView(game, scope, myResult, now) {
   const eligible = eligibleMembers(game,scope)
   const myGuesses = guessesFor(game,scope.userId)
   const mine = myGuesses.at(-1)
-  const invite = invitation(game, waiting(game), now)
+  const invite = !game.directScope && invitation(game, waiting(game), now)
   const remaining = attemptsLeft(myGuesses.length)
   const canGuess = status === 'active' && eligible.includes(scope.userId) &&
     !game.correctBy.includes(scope.userId) && remaining > 0
@@ -180,6 +181,46 @@ async function publish(scope, game, targets) {
   catch { /* optional hint */ }
 }
 
+// A new private drawing has its own document. Keep old pair-keyed games addressable:
+// new clients can finish them without rewriting production data on upgrade.
+function directDocs(scope, cursor) {
+  return {$or:[{directScope:scope.key,...(cursor?{gameId:{$lt:cursor}}:{})},{_id:scope.key}]}
+}
+async function selected(scope,id) {
+  const legacy=await Games.findById(scope.key).lean()
+  if(!id || legacy?.gameId===id)return legacy
+  return scope.groupId ? null : Games.findOne({directScope:scope.key,gameId:id}).lean()
+}
+const directOrder={directScope:-1,gameId:-1}
+const listProjection='-strokes -history -pendingResults -contestHistory'
+async function directInbox(scope,query) {
+  const id=query.gameId===undefined?null:validGameId(query)
+  const cursor=query.cursor===undefined?null:validGameId({gameId:query.cursor})
+  const page=await Games.find(directDocs(scope,cursor)).sort(directOrder).limit(31).select(listProjection).lean()
+  const rows=page.slice(0,30)
+  const games=rows.map(row=>{
+    const v=toView(row,scope)
+    if(!v)return null
+    const {id,isDrawer,status,myCanGuess,correctCount,updatedAt,myResult,hint}=v
+    return {id,isDrawer,status,myCanGuess,correctCount,updatedAt,...(myResult?{myResult}:{}),...(hint?{hint}:{})}
+  }).filter(Boolean)
+  let choice=id || games.find(v=>v.myCanGuess)?.id
+  // Clients which only render `game` must still find an unanswered incoming
+  // drawing even when the most recent page contains only their own drawings.
+  if(!choice&&!cursor){
+    const unseen=await Games.findOne({directScope:scope.key,status:'active',eligibleIds:scope.userId}).sort({gameId:-1}).select(listProjection).lean()
+    if(unseen&&toView(unseen,scope)?.myCanGuess)choice=unseen.gameId
+    if(!choice){
+      const previous=await Games.findById(scope.key).select(listProjection).lean()
+      if(previous&&toView(previous,scope)?.myCanGuess)choice=previous.gameId
+    }
+  }
+  choice??=games[0]?.id
+  const game=choice ? toView(await selected(scope,choice),scope) : null
+  if(id&&!game)throw hide()
+  return {directMulti:true,game,games,nextCursor:page.length>rows.length?rows.at(-1).gameId:null}
+}
+
 async function start(scope, body) {
   const term = body?.termId==='custom' ? {id:'custom',label:cleanPrompt(body.customTerm,24),alternatives:[]} : catalog.available(body?.termId)
   if(!term)throw invalid('请选择有效题目')
@@ -187,12 +228,31 @@ async function start(scope, body) {
   if(hint&&[term.label,...term.alternatives].some(v=>normalizedAnswer(hint).includes(normalizedAnswer(v))))
     throw invalid('提示里不能直接写答案')
   const strokes = normalizeStrokes(body?.strokes)
+  if (!scope.groupId) {
+    const gameId=new ObjectId().toHexString()
+    const eligibleIds=await allowedPlayers(scope)
+    if(!eligibleIds.length)throw invalid('至少需要一位可以参与的好友')
+    const key=body.clientId
+    if(key!==undefined && (typeof key!=='string'||!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(key)))throw invalid('画题发送标识无效')
+    const _id=key ? scope.key+':'+scope.userId+':'+key.toLowerCase() : scope.key+':'+gameId
+    const customTerm=term.id==='custom'?term.label:''
+    const sendHash=key && createHash('sha256').update(JSON.stringify([term.id,customTerm,hint,strokes])).digest('hex')
+    let next
+    try {
+      next=(await Games.create({_id,directScope:scope.key,gameId,peerIds:scope.peerIds,sendHash,
+        drawerId:scope.userId,termId:term.id,customTerm,hint,strokes,
+        eligibleIds,guesses:[],correctBy:[],version:1,status:'active',archiveMigrated:true,updatedAt:new Date()})).toObject()
+    }catch(err){
+      if(!key||err.code!==11000)throw err
+      const prior=await Games.findById(_id).lean()
+      if(!prior||prior.sendHash!==sendHash)throw conflict('此发送标识已用于其他画题')
+      return prior
+    }
+    await publish(scope,next,eligibleIds)
+    return next
+  }
   let existing = await Games.findById(scope.key).lean()
   if (existing && roundStatus(existing,scope) === 'active' && scope.members.includes(existing.drawerId)) throw conflict('还有一局没揭晓，请先完成这一局')
-  if(!scope.groupId&&existing&&roundStatus(existing,scope)==='revealed'){
-    const next=liveNext(existing)
-    if(next?.state!=='accepted'||next.by!==scope.userId)throw conflict('先请对方确认换你画，再发送下一题')
-  }
   const participants=await allowedPlayers(scope)
   const nextId=randomBytes(12).toString('hex')
   const match=contest.round(existing,scope,existing&&roundStatus(existing,scope),participants,nextId)
@@ -280,7 +340,7 @@ async function update(scope, body, reveal, notify) {
     if (!normalized || [...answer].length > 48) throw invalid('请输入 1 到 48 个字符')
   }
   for (let i=0;i<8;i++) {
-    const existing = await Games.findById(scope.key).lean()
+    const existing = await selected(scope,gameId)
     if (!existing || existing.gameId !== gameId || !participates(existing,scope)) throw hide()
     if (reveal && !canReveal(existing,scope)) throw new HttpError('群聊里只有画的人能揭晓答案',403)
     if (!reveal && !existing.eligibleIds.includes(scope.userId)) throw new HttpError('画的人不用猜自己的画',403)
@@ -308,7 +368,7 @@ async function update(scope, body, reveal, notify) {
     const card = resultCard(predicted,scope.groupId,reveal)
     const e = card && outbox.event({_id:scope.userId,nickname:scope.actorName},scope.groupId ? {groupId:scope.groupId} : {peerId:scope.members.find(id=>id!==scope.userId)},
       'drawResult',gameId,version,card,scope.members)
-    const changed = await Games.findOneAndUpdate({_id:scope.key,gameId,version:existing.version,status:'active',...notExpired('guesses.0',at)},
+    const changed = await Games.findOneAndUpdate({_id:existing._id??scope.key,gameId,version:existing.version,status:'active',...(existing.directScope?{}:notExpired('guesses.0',at))},
       {$set:{...fields,updatedAt:at},$inc:{version:1},...(e && {$push:{pendingResults:e}})},{new:true}).lean()
     if (changed) {
       const view = toView(changed,scope,myResult)
@@ -323,14 +383,14 @@ async function update(scope, body, reveal, notify) {
 
 async function cancel(scope, body) {
   const gameId = validGameId(body)
-  const existing = await Games.findById(scope.key).lean()
+  const existing = await selected(scope,gameId)
   if (!existing || existing.gameId !== gameId || !participates(existing,scope)) throw hide()
   if (existing.drawerId !== scope.userId) throw new HttpError('只有发起人能取消邀请',403)
   const at = new Date()
   const current = toView(existing,scope,undefined,at)
   if (current.status === 'expired' || current.status === 'cancelled') return current
-  if (!current.invite) throw conflict('已经有人参与，无法取消邀请')
-  const next = await Games.findOneAndUpdate({_id:scope.key,gameId,version:existing.version,status:'active',...notExpired('guesses.0',at)},
+  if (existing.directScope ? existing.guesses.length || existing.status!=='active' : !current.invite) throw conflict('已经有人参与，无法取消邀请')
+  const next = await Games.findOneAndUpdate({_id:existing._id??scope.key,gameId,version:existing.version,status:'active',...(existing.directScope?{}:notExpired('guesses.0',at))},
     {$set:{status:'cancelled',updatedAt:at},$inc:{version:1}},{new:true,runValidators:true}).lean()
   if (!next) throw conflict('画局状态已更新，请刷新后再试')
   await publish(scope,next,[next.drawerId,...eligibleMembers(next,scope)])
@@ -367,10 +427,19 @@ router.get('/overview',auth,async ctx=>{
   const accessible=new Map([...peers,...memberships.map(g=>['group:'+String(g._id),{
     groupId:String(g._id),groupOwner:String(g.ownerId||''),members:g.members.map(m=>String(m.userId)),userId
   }])])
-  const rows=await Games.find({_id:{$in:[...accessible.keys()]}}).sort({updatedAt:-1}).limit(400).select('-strokes -pendingResults').lean()
+  const keys=[...accessible.keys()]
+  // Pick one entry per conversation; a still-answerable incoming drawing outranks a closed or outgoing drawing.
+  const rows=await Games.aggregate([
+    {$match:{$or:[{_id:{$in:keys}},{directScope:{$in:keys}}]}},
+    {$project:{strokes:0,pendingResults:0}},
+    {$set:{_priority:{$cond:[{$and:[{$eq:['$status','active']},{$ne:['$drawerId',userId]}]},1,0]}}},
+    {$sort:{_priority:-1,updatedAt:-1,_id:-1}},
+    {$group:{_id:{$ifNull:['$directScope','$_id']},row:{$first:'$$ROOT'}}},
+    {$replaceRoot:{newRoot:'$row'}},{$sort:{updatedAt:-1,_id:-1}},{$limit:400}
+  ])
   let budget=220
   const scopes=rows.map(row=>{
-    const scope=accessible.get(row._id); const v=toView(row,scope); const c=v?.competition
+    const scope=accessible.get(row.directScope||row._id); const v=toView(row,scope); const c=v?.competition
     const seriesAction=c?.phase==='ready' ? !c.ready : c?.isMyTurn===true
     const active=v?.status==='active'||c&&c.phase!=='finished' ?
       {id:v.id,version:v.version,turn:v.myCanGuess||seriesAction?'mine':'waiting',updatedAt:row.updatedAt,remainingMs:v.invite?.remainingMs,
@@ -392,10 +461,11 @@ async function archiveDraw(g,scope) {
 }
 async function migrateDraw(scopes) {
   if(!scopes.size)return
-  const cursor=Games.collection.find({_id:{$in:[...scopes.keys()]},$or:[{archiveMigrated:{$ne:true}},
-    {status:'revealed',$expr:{$ne:[{$ifNull:['$archivedGame','']},'$gameId']}}]})
+  const keys=[...scopes.keys()]
+  const cursor=Games.collection.find({$and:[{$or:[{_id:{$in:keys}},{directScope:{$in:keys}}]},
+    {$or:[{archiveMigrated:{$ne:true}},{status:'revealed',$expr:{$ne:[{$ifNull:['$archivedGame','']},'$gameId']}}]}]})
   for await (const g of cursor){
-    const scope=scopes.get(g._id)
+    const scope=scopes.get(g.directScope||g._id)
     await archiveDraw(g,scope)
     await Games.collection.updateOne({_id:g._id,gameId:g.gameId,version:g.version},
       {$set:{archiveMigrated:true,...(g.status==='revealed'?{archivedGame:g.gameId}:{})}})
@@ -432,7 +502,14 @@ router.get('/history',auth,async ctx=>{
   const scope=await scopeFor(ctx.state.drawUser,ctx.query)
   const id=ctx.query.gameId
   if (id!==undefined && (typeof id!=='string'||!oid.test(id))) throw invalid('画局标识无效')
-  const result=drawHistory(await Games.findById(scope.key).lean(),scope,id)
+  let result
+  if(!scope.groupId&&!id){
+    const [newer,legacy]=await Promise.all([Games.find({directScope:scope.key,status:'revealed'}).sort({updatedAt:-1}).limit(30).select(listProjection).lean(),Games.findById(scope.key).lean()])
+    result={history:[...newer,legacy].filter(Boolean).flatMap(g=>drawHistory(g,scope).history).sort((a,b)=>new Date(b.updatedAt)-new Date(a.updatedAt)).slice(0,30)}
+  }else{
+    const row=!scope.groupId ? await selected(scope,id)||await Games.findById(scope.key).lean() : await Games.findById(scope.key).lean()
+    result=drawHistory(row,scope,id)
+  }
   if(id&&(!result.game||!result.game.strokes)){
     const saved=await archive.detail('draw',id,scope)
     if(saved)result.game=saved
@@ -461,10 +538,10 @@ router.post('/next-turn',auth,async ctx=>{
   const body=ctx.request.body
   const scope=await scopeFor(ctx.state.drawUser,body)
   const gameId=validGameId(body)
-  const game=await Games.findById(scope.key).lean()
+  const game=await selected(scope,gameId)
   if(game?.gameId!==gameId)throw hide()
   const nextTurn=nextTurnPatch(game,scope,body)
-  const changed=await Games.findOneAndUpdate({_id:scope.key,gameId,version:game.version},{$set:{nextTurn},$inc:{version:1}},{new:true}).lean()
+  const changed=await Games.findOneAndUpdate({_id:game._id,gameId,version:game.version},{$set:{nextTurn},$inc:{version:1}},{new:true}).lean()
   if(!changed)throw conflict('画局已更新，请刷新')
   await publish(scope,changed)
   ctx.body=Response.success({game:toView(changed,scope)})
@@ -497,15 +574,15 @@ router.get('/terms',auth,async ctx => {
 })
 router.get('/',auth,async ctx => {
   const scope = await scopeFor(ctx.state.drawUser,ctx.query)
-  ctx.body = Response.success({game:toView(await Games.findById(scope.key).lean(),scope),
-    ...(scope.groupId?{groupOrganizer:contest.isOrganizer(scope)}:{})})
+  ctx.body = Response.success(scope.groupId?{game:toView(await Games.findById(scope.key).lean(),scope),
+    groupOrganizer:contest.isOrganizer(scope)}:await directInbox(scope,ctx.query))
 })
 router.post('/start',auth,async ctx => {
   const body = ctx.request.body
   const scope = await scopeFor(ctx.state.drawUser,body)
   const game = await start(scope,body)
   const target = scope.groupId ? {groupId:scope.groupId} : {peerId:scope.peerIds.find(id=>id!==scope.userId)}
-  const gameMessage = await sendGameReminder(ctx.state.drawActor,target,'draw',game.gameId,game.version)
+  const gameMessage = await sendGameReminder(ctx.state.drawActor,target,'draw',game.gameId,game.directScope?1:game.version)
   ctx.body = Response.success({game:toView(game,scope),gameMessage})
 })
 for (const [path,reveal] of [['/guess',false],['/reveal',true]]) router.post(path,auth,async ctx => {
@@ -514,8 +591,8 @@ for (const [path,reveal] of [['/guess',false],['/reveal',true]]) router.post(pat
   scope.actorName = ctx.state.drawActor.nickname || ctx.state.drawActor.username
   if (scope.groupId) scope.nickname = ctx.state.drawActor.nickname || '群友'
   let gameMessage
-  const notify = async (_game,_text,_outcome,_leader,e) => {
-    gameMessage = await outbox.deliver(Games.collection,scope.key,e,sendGameReminder)
+  const notify = async (row,_text,_outcome,_leader,e) => {
+    gameMessage = await outbox.deliver(Games.collection,row._id,e,sendGameReminder)
   }
   const game = await update(scope,body,reveal,notify)
   ctx.body = Response.success({game,gameMessage})
@@ -531,11 +608,12 @@ async function listGameNotices(userId) {
   if (Games.db.readyState === 1) await outbox.replay(Games.collection,{},userId,sendGameReminder)
   const uid = String(userId)
   if (!oid.test(uid)) return []
-  const rows = await Games.find({
-    status:'active',eligibleIds:uid,correctBy:{$ne:uid},...notExpired('guesses.0'),
+  const rows = await Games.aggregate([{$match:{
+    status:'active',eligibleIds:uid,correctBy:{$ne:uid},$or:[{directScope:{$type:'string'}},...notExpired('guesses.0').$or],
     $expr:{$lt:[{$size:{$filter:{input:{$ifNull:['$guesses',[]]},as:'guess',cond:{$eq:['$$guess.userId',uid]}}}},MAX_ATTEMPTS_PER_USER]},
-  })
-    .sort({updatedAt:-1}).limit(20).select('gameId version groupId peerIds updatedAt').lean()
+  }},{$sort:{updatedAt:-1,_id:-1}},{$group:{_id:{$ifNull:['$directScope','$_id']},row:{$first:{
+    gameId:'$gameId',version:'$version',groupId:'$groupId',peerIds:'$peerIds',updatedAt:'$updatedAt'
+  }}}},{$replaceRoot:{newRoot:'$row'}},{$sort:{updatedAt:-1,gameId:-1}},{$limit:20}])
   if (!rows.length) return []
   const direct = rows.filter(row=>!row.groupId && row.peerIds?.length === 2 && row.peerIds.includes(uid))
   const groupIds = rows.filter(row=>row.groupId).map(row=>row.groupId)
@@ -562,4 +640,4 @@ async function listGameNotices(userId) {
 module.exports = router
 module.exports.groupProgress = groupProgress
 module.exports.listGameNotices = listGameNotices
-module.exports._test = {archiveDraw,migrateDraw,historyScopes,start,normalizeStrokes, normalizedAnswer, toView, update, drawHistory, nextTurnPatch, TERMS}
+module.exports._test = {archiveDraw,migrateDraw,historyScopes,directInbox,start,normalizeStrokes, normalizedAnswer, toView, update, drawHistory, nextTurnPatch, TERMS}

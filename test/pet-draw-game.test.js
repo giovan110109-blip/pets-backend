@@ -183,8 +183,27 @@ test('real Mongo plus HTTP: private and group rounds, duplicate start races, not
   denied.add(b); await call('/start',a,{peerId:b,...launch},404); denied.delete(b)
   assert.equal((await call('?peerId='+b,a)).game,null)
   const both = await Promise.all([call('/start',a,{peerId:b,...launch},null),call('/start',a,{peerId:b,...launch},null)])
-  assert.deepEqual(both.map(r=>r.status).sort(),[200,409])
-  const direct = both.find(r=>r.status===200).data.game
+  assert.deepEqual(both.map(r=>r.status),[200,200])
+  const direct = both[0].data.game,second=both[1].data.game
+  assert.notEqual(direct.id,second.id)
+  const reverse=(await call('/start',b,{peerId:a,...launch,termId:'cat'})).game
+  assert.ok(reverse.isDrawer)
+  const inbox=await call('?peerId='+a,b)
+  assert.equal(inbox.directMulti,true)
+  assert.deepEqual(new Set(inbox.games.map(g=>g.id)),new Set([direct.id,second.id,reverse.id]))
+  assert.ok(inbox.games.every(g=>!('term' in g)&&!('strokes' in g)))
+  assert.equal((await call('?peerId='+a+'&gameId='+second.id,b)).game.id,second.id)
+  await call('?peerId='+a+'&gameId='+('f'.repeat(24)),b,null,404)
+  await call('/guess',a,{peerId:b,gameId:direct.id,answer:'猫砂盆'},403)
+  await call('/guess',c,{peerId:a,gameId:direct.id,answer:'猫砂盆'},404)
+  await Games.updateOne({gameId:second.id},{$set:{updatedAt:new Date(Date.now()-600_000)}})
+  const late=(await call('?peerId='+a+'&gameId='+second.id,b)).game
+  assert.equal(late.status,'active');assert.equal(late.invite,undefined)
+  const notices=(await draw.listGameNotices(b)).filter(n=>n.peerId===a)
+  assert.equal(notices.length,1)
+  const reverseSolved=(await call('/guess',a,{peerId:b,gameId:reverse.id,answer:'猫'})).game
+  assert.equal(reverseSolved.myResult,'correct')
+  assert.equal((await call('?peerId='+a+'&gameId='+second.id,b)).game.myAttemptsLeft,3)
   assert.equal(direct.term,'猫砂盆')
   const dm=await require('../src/models/petChatMessage').findOne({thread:'pet-friends:'+pair,kind:'reminder'}).lean()
   assert.ok(dm?.gameNotice===true,'the normal private reminder is tagged internally')
@@ -202,15 +221,31 @@ test('real Mongo plus HTTP: private and group rounds, duplicate start races, not
   assert.ok(directView.find(row=>row.id===String(dm._id)&&row.kind==='reminder'&&row.gameNotice===true))
   assert.ok(directView.find(row=>row.kind==='text'&&row.text===dm.text&&!row.gameNotice))
   assert.equal((await call('?peerId='+a,b)).game.term,undefined)
-  assert.ok((await draw.listGameNotices(b)).some(n=>n.gameId===direct.id&&n.peerId===a))
+  assert.equal((await draw.listGameNotices(b)).filter(n=>n.peerId===a).length,1)
   assert.equal((await call('?peerId='+a,b)).game.canReveal,true)
   const wrong=(await call('/guess',b,{peerId:a,gameId:direct.id,answer:'浴缸'})).game
   assert.equal(wrong.status,'active'); assert.equal(wrong.term,undefined); assert.equal(wrong.myResult,'wrong')
-  assert.deepEqual((await call('?peerId='+a,b)).game.myGuesses,[{answer:'浴缸',correct:false}])
+  assert.deepEqual((await call('?peerId='+a+'&gameId='+direct.id,b)).game.myGuesses,[{answer:'浴缸',correct:false}])
   assert.equal(wrong.myAttemptsLeft,2)
   const solved=(await call('/guess',b,{peerId:a,gameId:direct.id,answer:'猫厕所！'})).game
   assert.equal(solved.status,'revealed'); assert.equal(solved.term,'猫砂盆')
   assert.deepEqual(solved.guesses.map(g=>g.correct),[false,true])
+  assert.deepEqual((await draw.listGameNotices(b)).filter(n=>n.peerId===a).map(n=>n.gameId),[second.id])
+  const untouched=(await call('?peerId='+a+'&gameId='+second.id,b)).game
+  assert.equal(untouched.myAttemptsLeft,3);assert.equal(untouched.myResult,undefined)
+  await call('/guess',b,{peerId:a,gameId:second.id,answer:'猫砂盆'})
+  assert.equal((await draw.listGameNotices(b)).filter(n=>n.peerId===a).length,0)
+  assert.equal((await call('/history?peerId='+a+'&gameId='+direct.id,b)).game.id,direct.id)
+  assert.ok((await call('/records?peerId='+a+'&kind=draw',b)).history.some(g=>g.id===direct.id))
+  const newDraft={peerId:b,...launch,clientId:randomUUID()}
+  const twins=await Promise.all([call('/start',a,newDraft),call('/start',a,newDraft)])
+  const next=twins[0].game
+  assert.equal(twins[1].game.id,next.id)
+  await call('/start',a,{...newDraft,termId:'cat'},409)
+  assert.ok(next.isDrawer,'same player may draw immediately after settlement without nextTurn')
+  const over=(await call('/overview',b)).scopes.filter(s=>s.peerId===a)
+  assert.equal(over.length,1)
+  assert.equal(over[0].active.id,next.id)
   await Friendship.updateOne({_id:pair},{$set:{active:false,blockedBy:[b]}})
   await call('?peerId='+a,b,null,404)
   const round=(await call('/start',a,{groupId,...launch})).game
@@ -255,7 +290,7 @@ test('real Mongo plus HTTP: private and group rounds, duplicate start races, not
   assert.equal(finalRaced.status,'revealed')
   assert.equal(finalRaced.correctCount,2)
   assert.equal(finalRaced.guesses.length,2)
-  assert.ok(await Games.countDocuments()===2)
+  assert.equal(await Games.countDocuments(),5)
   const wait=(await call('/start',a,{groupId,...launch})).game
   assert.equal(wait.invite.canCancel,true)
   assert.equal((await call('?groupId='+groupId,c)).game.invite.canCancel,false)
@@ -275,6 +310,24 @@ test('real Mongo plus HTTP: private and group rounds, duplicate start races, not
   const guess=(await call('/guess',c,{groupId,gameId:restarted.id,answer:'浴缸'})).game
   assert.equal(guess.invite,undefined)
   await call('/cancel',a,{groupId,gameId:restarted.id},409)
+
+  // Upgrade without a destructive migration: a real old-format row and 32
+  // new rows coexist, remain selectable, and don't leak across friend scopes.
+  const cd=[c,d].sort(),cdKey='friend:'+cd.join(':'),legacyId='8'.repeat(24)
+  await Friendship.create({_id:cd.join(':'),memberIds:cd,conversationId:'pet-friends:'+cd.join(':'),active:true,everAccepted:true,blockedBy:[],revision:0})
+  await Games.create({_id:cdKey,gameId:legacyId,peerIds:cd,drawerId:d,termId:'cat',strokes:good,eligibleIds:[c],guesses:[],correctBy:[],
+    version:4,status:'active',updatedAt:new Date()})
+  const newIds=[]
+  for(let i=0;i<32;i++)newIds.push((await call('/start',c,{peerId:d,...launch})).game.id)
+  const first=await call('?peerId='+d,c),last=await call('?peerId='+d+'&cursor='+first.nextCursor,c)
+  assert.equal(first.games.length,30);assert.equal(last.games.length,3);assert.equal(last.nextCursor,null)
+  const all=[...first.games,...last.games].map(g=>g.id)
+  assert.equal(new Set(all).size,33);assert.ok(all.includes(legacyId));assert.ok(newIds.every(id=>all.includes(id)))
+  assert.equal(first.game.id,legacyId,'pre-upgrade client defaults to an answerable incoming drawing')
+  assert.equal((await call('?peerId='+d+'&gameId='+legacyId,c)).game.term,undefined)
+  assert.equal((await call('/guess',c,{peerId:d,gameId:legacyId,answer:'猫'})).game.myResult,'correct')
+  await call('?peerId='+d+'&gameId='+direct.id,c,null,404)
+  await call('/guess',c,{peerId:d,gameId:direct.id,answer:'猫'},404)
 })
 
 test('group standings stay hidden until reveal and exclude departed players', () => {

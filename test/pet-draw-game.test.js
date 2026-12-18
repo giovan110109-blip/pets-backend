@@ -43,6 +43,67 @@ test('round views do not leak any hidden answer, other guesses or prior rounds',
   assert.deepEqual(view('c',{...game,status:'revealed'}).guesses,game.guesses)
 })
 
+test('three distinct attempts finish private rounds and preserve private histories', async t => {
+  const { update, toView, TERMS } = draw._test
+  assert.equal(TERMS.length,72)
+  assert.equal(new Set(TERMS.map(term=>term.id)).size,TERMS.length)
+  assert.equal(new Set(TERMS.map(term=>term.label)).size,TERMS.length)
+  const owner='a'.repeat(24), guest='b'.repeat(24), another='c'.repeat(24), id='d'.repeat(24)
+  const members=[owner,guest,another]
+  const group = userId => ({key:'group',groupId:'group',userId,members})
+  const direct = userId => ({key:'direct',userId,members:[owner,guest]})
+  const fresh = (eligibleIds=[guest]) => ({
+    gameId:id,drawerId:owner,status:'active',version:1,termId:'litter-box',
+    eligibleIds,correctBy:[],guesses:[],strokes:good,updatedAt:new Date(),
+  })
+  let row=fresh()
+  const query = value => ({lean:async()=>structuredClone(value)})
+  const realFind=Games.findById, realUpdate=Games.findOneAndUpdate
+  const push=require('../src/services/petChatPushService')
+  const realPublish=push.publish
+  Games.findById=()=>query(row)
+  Games.findOneAndUpdate=(filter, change)=>{
+    if(filter.version !== row.version || row.status !== 'active')return query(null)
+    row={...row,...change.$set,version:row.version+1}
+    return query(row)
+  }
+  push.publish=async()=>{}
+  t.after(()=>{Games.findById=realFind; Games.findOneAndUpdate=realUpdate; push.publish=realPublish})
+  const guess = (scope,answer)=>update(scope,{gameId:id,answer},false)
+  let view=await guess(direct(guest),'浴缸')
+  assert.equal(view.myAttemptsLeft,2)
+  assert.deepEqual(view.myGuesses,[{answer:'浴缸',correct:false}])
+  assert.equal(view.term,undefined)
+  assert.equal(toView(row,direct(owner)).myGuesses,undefined)
+  view=await guess(direct(guest),' 浴缸！ ')
+  assert.equal(view.myAttemptsLeft,2)
+  assert.equal(view.myGuesses.length,1)
+  await guess(direct(guest),'沙发')
+  view=await guess(direct(guest),'桌子')
+  assert.equal(view.status,'revealed')
+  assert.equal(view.term,'猫砂盆')
+  assert.equal(view.myCanGuess,false)
+  assert.deepEqual(view.guesses.map(g=>g.answer),['浴缸','沙发','桌子'])
+  assert.equal((await guess(direct(guest),'猫砂盆')).guesses.length,3)
+  row=fresh()
+  await guess(direct(guest),'浴缸')
+  view=await update(direct(guest),{gameId:id},true)
+  assert.equal(view.status,'revealed')
+  assert.equal(view.guesses.length,1)
+  row=fresh([guest,another])
+  await assert.rejects(update(group(guest),{gameId:id},true),{status:403})
+  for(const word of ['浴缸','沙发','桌子']) view=await guess(group(guest),word)
+  assert.equal(view.status,'active')
+  assert.equal(view.myCanGuess,false)
+  assert.equal(view.myAttemptsLeft,0)
+  assert.equal(toView(row,group(another)).myAttemptsLeft,3)
+  assert.deepEqual(toView(row,group(another)).myGuesses,[])
+  assert.equal(toView(row,group(another)).term,undefined)
+  view=await guess(group(another),'猫厕所')
+  assert.equal(view.status,'revealed')
+  assert.deepEqual(view.guesses.map(g=>g.correct),[false,false,false,true])
+})
+
 test('real Mongo plus HTTP: private and group rounds, duplicate start races, notices, reveals and access revocation',
   { skip:!process.env.PET_TEST_MONGO_PORT }, async t => {
   const port=process.env.PET_TEST_MONGO_PORT, password=process.env.PET_TEST_MONGO_PASSWORD
@@ -114,9 +175,11 @@ test('real Mongo plus HTTP: private and group rounds, duplicate start races, not
   assert.ok(directView.find(row=>row.kind==='text'&&row.text===dm.text&&!row.gameNotice))
   assert.equal((await call('?peerId='+a,b)).game.term,undefined)
   assert.ok((await draw.listGameNotices(b)).some(n=>n.gameId===direct.id&&n.peerId===a))
-  await call('/reveal',b,{peerId:a,gameId:direct.id},403)
+  assert.equal((await call('?peerId='+a,b)).game.canReveal,true)
   const wrong=(await call('/guess',b,{peerId:a,gameId:direct.id,answer:'浴缸'})).game
   assert.equal(wrong.status,'active'); assert.equal(wrong.term,undefined); assert.equal(wrong.myResult,'wrong')
+  assert.deepEqual((await call('?peerId='+a,b)).game.myGuesses,[{answer:'浴缸',correct:false}])
+  assert.equal(wrong.myAttemptsLeft,2)
   const solved=(await call('/guess',b,{peerId:a,gameId:direct.id,answer:'猫厕所！'})).game
   assert.equal(solved.status,'revealed'); assert.equal(solved.term,'猫砂盆')
   assert.deepEqual(solved.guesses.map(g=>g.correct),[false,true])
@@ -139,6 +202,7 @@ test('real Mongo plus HTTP: private and group rounds, duplicate start races, not
   await assert.rejects(groupService.send(b,groupForBob,{kind:'reminder',clientId:randomUUID(),text:'手写群提醒'}),{status:400})
   await call('?groupId='+groupId,d,null,404)
   assert.ok((await draw.listGameNotices(c)).some(n=>n.gameId===round.id&&n.groupId===groupId))
+  await call('/reveal',b,{groupId,gameId:round.id},403)
   const active=(await call('/guess',b,{groupId,gameId:round.id,answer:'猫砂盆'})).game
   assert.equal(active.status,'active'); assert.equal(active.myResult,'correct'); assert.equal(active.term,undefined)
   assert.equal((await call('?groupId='+groupId,c)).game.guesses,undefined)

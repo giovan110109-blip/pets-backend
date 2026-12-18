@@ -29,9 +29,69 @@ const TERMS = Object.freeze([
   { id: 'cactus', label: '仙人掌', alternatives: ['仙人球'] },
   { id: 'telescope', label: '望远镜', alternatives: ['天文望远镜'] },
   { id: 'coffee', label: '咖啡', alternatives: ['一杯咖啡','咖啡杯'] },
+  { id: 'cat', label: '猫', alternatives: ['小猫','猫咪'] },
+  { id: 'dog', label: '狗', alternatives: ['小狗','狗狗'] },
+  { id: 'rabbit', label: '兔子', alternatives: ['小白兔','小兔子'] },
+  { id: 'elephant', label: '大象', alternatives: ['象'] },
+  { id: 'giraffe', label: '长颈鹿', alternatives: [] },
+  { id: 'turtle', label: '乌龟', alternatives: ['龟','小乌龟'] },
+  { id: 'penguin', label: '企鹅', alternatives: [] },
+  { id: 'octopus', label: '章鱼', alternatives: ['八爪鱼'] },
+  { id: 'whale', label: '鲸鱼', alternatives: ['鲸'] },
+  { id: 'butterfly', label: '蝴蝶', alternatives: [] },
+  { id: 'bee', label: '蜜蜂', alternatives: [] },
+  { id: 'snail', label: '蜗牛', alternatives: [] },
+  { id: 'owl', label: '猫头鹰', alternatives: [] },
+  { id: 'fox', label: '狐狸', alternatives: [] },
+  { id: 'crab', label: '螃蟹', alternatives: [] },
+  { id: 'dolphin', label: '海豚', alternatives: [] },
+  { id: 'banana', label: '香蕉', alternatives: [] },
+  { id: 'pineapple', label: '菠萝', alternatives: ['凤梨'] },
+  { id: 'strawberry', label: '草莓', alternatives: [] },
+  { id: 'cherries', label: '樱桃', alternatives: ['车厘子'] },
+  { id: 'carrot', label: '胡萝卜', alternatives: ['红萝卜'] },
+  { id: 'corn', label: '玉米', alternatives: ['苞米'] },
+  { id: 'mushroom', label: '蘑菇', alternatives: [] },
+  { id: 'eggplant', label: '茄子', alternatives: [] },
+  { id: 'pizza', label: '披萨', alternatives: ['比萨','披萨饼'] },
+  { id: 'hamburger', label: '汉堡', alternatives: ['汉堡包'] },
+  { id: 'donut', label: '甜甜圈', alternatives: ['多拿滋','甜圈'] },
+  { id: 'birthday-cake', label: '生日蛋糕', alternatives: ['蛋糕'] },
+  { id: 'popcorn', label: '爆米花', alternatives: [] },
+  { id: 'lollipop', label: '棒棒糖', alternatives: [] },
+  { id: 'dumplings', label: '饺子', alternatives: ['水饺'] },
+  { id: 'bubble-tea', label: '珍珠奶茶', alternatives: ['奶茶','波霸奶茶'] },
+  { id: 'bicycle', label: '自行车', alternatives: ['单车','脚踏车'] },
+  { id: 'train', label: '火车', alternatives: ['列车'] },
+  { id: 'sailboat', label: '帆船', alternatives: [] },
+  { id: 'rocket', label: '火箭', alternatives: [] },
+  { id: 'traffic-light', label: '红绿灯', alternatives: ['交通灯','交通信号灯'] },
+  { id: 'lighthouse', label: '灯塔', alternatives: [] },
+  { id: 'ferris-wheel', label: '摩天轮', alternatives: [] },
+  { id: 'windmill', label: '风车', alternatives: [] },
+  { id: 'tent', label: '帐篷', alternatives: [] },
+  { id: 'kite', label: '风筝', alternatives: [] },
+  { id: 'balloon', label: '气球', alternatives: [] },
+  { id: 'hourglass', label: '沙漏', alternatives: [] },
+  { id: 'alarm-clock', label: '闹钟', alternatives: [] },
+  { id: 'magnifying-glass', label: '放大镜', alternatives: [] },
+  { id: 'scissors', label: '剪刀', alternatives: [] },
+  { id: 'watering-can', label: '浇水壶', alternatives: ['洒水壶','花洒壶'] },
+  { id: 'toothbrush', label: '牙刷', alternatives: [] },
+  { id: 'headphones', label: '耳机', alternatives: ['头戴耳机','头戴式耳机'] },
+  { id: 'guitar', label: '吉他', alternatives: [] },
+  { id: 'piano', label: '钢琴', alternatives: [] },
+  { id: 'camera', label: '相机', alternatives: ['照相机'] },
+  { id: 'key', label: '钥匙', alternatives: [] },
+  { id: 'lock', label: '锁', alternatives: ['挂锁'] },
+  { id: 'rainbow', label: '彩虹', alternatives: [] },
+  { id: 'volcano', label: '火山', alternatives: [] },
+  { id: 'crescent', label: '弯月', alternatives: ['月牙','月亮'] },
+  { id: 'lightning', label: '闪电', alternatives: [] },
+  { id: 'snowflake', label: '雪花', alternatives: [] },
 ])
 const termById = new Map(TERMS.map(t => [t.id,t]))
-const MAX_ATTEMPTS_PER_USER = 12
+const MAX_ATTEMPTS_PER_USER = 3
 const hide = () => new HttpError('互动不存在或当前账号没有权限',404)
 const invalid = message => new HttpError(message,400)
 const conflict = message => new HttpError(message,409)
@@ -93,25 +153,47 @@ function normalizeStrokes(input) {
 
 const eligibleMembers = (game, scope) => game.eligibleIds.filter(id => scope.members.includes(id))
 const participates = (game,scope) => game.drawerId === scope.userId || game.eligibleIds.includes(scope.userId)
+const guessesFor = (game,id) => game.guesses.filter(guess => guess.userId === id)
+const attemptsLeft = count => Math.max(0,MAX_ATTEMPTS_PER_USER-count)
+const canReveal = (game,scope) => game.drawerId === scope.userId ||
+  (!scope.groupId && game.eligibleIds.includes(scope.userId))
+function settled(game, eligible) {
+  return eligible.length > 0 && eligible.every(id =>
+    game.correctBy.includes(id) || attemptsLeft(guessesFor(game,id).length) === 0)
+}
+function roundStatus(game,scope,now) {
+  if (invitation(game,waiting(game),now)?.remainingMs === 0) return 'expired'
+  // 旧版留下的进行中记录也遵守三次上限，下一局可直接替换。
+  return game.status === 'active' && settled(game,eligibleMembers(game,scope)) ? 'revealed' : game.status
+}
 
 function toView(game, scope, myResult, now) {
   if (!game || !participates(game,scope)) return null
   const eligible = eligibleMembers(game,scope)
-  const mine = game.guesses.filter(g => g.userId === scope.userId).at(-1)
+  const myGuesses = guessesFor(game,scope.userId)
+  const mine = myGuesses.at(-1)
   const invite = invitation(game, waiting(game), now)
-  const status = invite?.remainingMs === 0 ? 'expired' : game.status
+  const status = roundStatus(game,scope,now)
+  const remaining = attemptsLeft(myGuesses.length)
+  const canGuess = status === 'active' && eligible.includes(scope.userId) &&
+    !game.correctBy.includes(scope.userId) && remaining > 0
   const closed = status === 'expired' || status === 'cancelled'
   const view = {
     id:game.gameId, version:game.version, drawerId:game.drawerId, strokes:closed ? [] : game.strokes,
     status, isDrawer:game.drawerId === scope.userId,
-    myCanGuess:status === 'active' && eligible.includes(scope.userId) && !game.correctBy.includes(scope.userId),
+    myCanGuess:canGuess, canReveal:status === 'active' && canReveal(game,scope),
+    maxAttempts:MAX_ATTEMPTS_PER_USER,
+    ...(eligible.includes(scope.userId) && !closed ? {
+      myAttemptsLeft:remaining,
+      myGuesses:myGuesses.map(({answer,correct})=>({answer,correct})),
+    } : {}),
     correctCount:eligible.filter(id => game.correctBy.includes(id)).length,
     eligibleCount:eligible.length, updatedAt:game.updatedAt,
-    ...(invite && !closed ? { invite:{ ...invite, canCancel:game.drawerId === scope.userId } } : {}),
+    ...(invite && status === 'active' ? { invite:{ ...invite, canCancel:game.drawerId === scope.userId } } : {}),
   }
   if (myResult || mine) view.myResult = myResult || (mine.correct ? 'correct' : 'wrong')
   if (!closed && (game.drawerId === scope.userId || status === 'revealed')) view.term = termById.get(game.termId)?.label
-  if (game.status === 'revealed') view.guesses = game.guesses.filter(g => eligible.includes(g.userId)).map(({userId,answer,correct})=>({userId,answer,correct}))
+  if (status === 'revealed') view.guesses = game.guesses.filter(g => eligible.includes(g.userId)).map(({userId,answer,correct})=>({userId,answer,correct}))
   return view
 }
 
@@ -141,7 +223,7 @@ async function start(scope, body) {
   if (!term) throw invalid('请选择有效题目')
   const strokes = normalizeStrokes(body?.strokes)
   const existing = await Games.findById(scope.key).lean()
-  if (existing?.status === 'active' && invitation(existing, waiting(existing))?.remainingMs !== 0 && scope.members.includes(existing.drawerId)) throw conflict('还有一局没揭晓，请先完成这一局')
+  if (existing && roundStatus(existing,scope) === 'active' && scope.members.includes(existing.drawerId)) throw conflict('还有一局没揭晓，请先完成这一局')
   const eligibleIds = await allowedPlayers(scope)
   if (!eligibleIds.length) throw invalid('至少需要一位可以参与的好友')
   const patch = {
@@ -175,23 +257,24 @@ async function update(scope, body, reveal) {
   for (let i=0;i<8;i++) {
     const existing = await Games.findById(scope.key).lean()
     if (!existing || existing.gameId !== gameId || !participates(existing,scope)) throw hide()
-    if (reveal && existing.drawerId !== scope.userId) throw new HttpError('只有画的人能揭晓答案',403)
+    if (reveal && !canReveal(existing,scope)) throw new HttpError('群聊里只有画的人能揭晓答案',403)
     if (!reveal && !existing.eligibleIds.includes(scope.userId)) throw new HttpError('画的人不用猜自己的画',403)
     const at = new Date()
     const current = toView(existing,scope,undefined,at)
     if (current.status !== 'active') return current
     let fields = { status:'revealed' }, myResult
     if (!reveal) {
-      const mine = existing.guesses.filter(g => g.userId === scope.userId)
+      const mine = guessesFor(existing,scope.userId)
       if (existing.correctBy.includes(scope.userId)) return toView(existing,scope,'correct')
       if (mine.some(g => normalizedAnswer(g.answer) === normalized)) return toView(existing,scope,'wrong')
-      if (mine.length >= MAX_ATTEMPTS_PER_USER) throw conflict('本局已猜过多次，等画的人揭晓吧')
+      if (attemptsLeft(mine.length) === 0) return current
       const t = termById.get(existing.termId)
       const correct = [t.label,...t.alternatives].some(a => normalizedAnswer(a) === normalized)
       const correctBy = correct ? [...existing.correctBy,scope.userId] : existing.correctBy
       myResult = correct ? 'correct' : 'wrong'
-      fields = { correctBy, guesses:[...existing.guesses,{userId:scope.userId,answer,correct}],
-        status:eligibleMembers(existing,scope).every(id => correctBy.includes(id)) ? 'revealed' : 'active' }
+      const guesses = [...existing.guesses,{userId:scope.userId,answer,correct}]
+      fields = { correctBy, guesses,
+        status:settled({correctBy,guesses},eligibleMembers(existing,scope)) ? 'revealed' : 'active' }
     }
     const changed = await Games.findOneAndUpdate({_id:scope.key,gameId,version:existing.version,status:'active',...notExpired('guesses.0',at)},
       {$set:{...fields,updatedAt:at},$inc:{version:1}},{new:true}).lean()
@@ -251,7 +334,10 @@ router.post('/cancel',auth,async ctx => {
 async function listGameNotices(userId) {
   const uid = String(userId)
   if (!oid.test(uid)) return []
-  const rows = await Games.find({status:'active',eligibleIds:uid,correctBy:{$ne:uid},...notExpired('guesses.0')})
+  const rows = await Games.find({
+    status:'active',eligibleIds:uid,correctBy:{$ne:uid},...notExpired('guesses.0'),
+    $expr:{$lt:[{$size:{$filter:{input:{$ifNull:['$guesses',[]]},as:'guess',cond:{$eq:['$$guess.userId',uid]}}}},MAX_ATTEMPTS_PER_USER]},
+  })
     .sort({updatedAt:-1}).limit(20).select('gameId version groupId peerIds updatedAt').lean()
   if (!rows.length) return []
   const direct = rows.filter(row=>!row.groupId && row.peerIds?.length === 2 && row.peerIds.includes(uid))
@@ -278,4 +364,4 @@ async function listGameNotices(userId) {
 
 module.exports = router
 module.exports.listGameNotices = listGameNotices
-module.exports._test = {normalizeStrokes, normalizedAnswer, toView}
+module.exports._test = {normalizeStrokes, normalizedAnswer, toView, update, TERMS}

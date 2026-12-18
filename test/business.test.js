@@ -121,7 +121,8 @@ test('migrated features with isolated Mongo, original-authority contract and act
   const gameMessages = (await call('/api/pets/chat/messages?'+new URLSearchParams({conversationId:opponentThread}),eve)).messages
   assert.equal(gameMessages.filter(row=>row.kind==='reminder'&&row.text.includes('邀请你下一局五子棋')).length,1)
   assert.equal(gameMessages.filter(row=>row.kind==='reminder'&&row.text.includes('发了一张你画我猜')).length,1)
-  assert.equal(gameMessages.filter(row=>row.kind==='reminder'&&row.text.includes('五子棋轮到你了')).length,1)
+  // Turns are signaled by gameNotices below, not persisted as chat bubbles.
+  assert.equal(gameMessages.filter(row=>row.kind==='reminder'&&row.text.includes('五子棋轮到你了')).length,0)
   assert.ok(!gameMessages.some(row=>row.text.includes('猫砂盆')))
   const answered=await call(gameBase+'draw/guess',eve,{peerId:String(a),gameId:drawing.id,answer:'猫砂盆'})
   assert.equal(answered.game.status,'revealed')
@@ -272,6 +273,31 @@ test('migrated features with isolated Mongo, original-authority contract and act
   await call('/api/pets/quick-reminders/active-role', bob, { roleKey:'jingjing', source:'selection' }, 200, 'PUT')
   // Isolate the later social-flow fixture from the valid reminder’s cooldown.
   await seed.db.collection('petchatratebuckets').deleteOne({ _id: 'quick:' + String(a) + ':' + String(b) })
+  const passPath = '/api/pets/chat/messages'
+  const passThread = 'legacy-chat-fixture'
+  const sendBall = (user, extras = {}, status = 200) => call(passPath, user, {
+    conversationId: passThread, clientId: randomUUID(), kind: 'football', ...extras,
+  }, status)
+  assert.equal((await call('/api/pets/friends', alice)).footballVersion, 1)
+  const pass = await sendBall(alice)
+  assert.equal(pass.kind, 'text')
+  assert.equal(pass.interaction, 'football')
+  assert.equal(pass.text, '传球给你')
+  const inbox = await call(passPath + '?conversationId=' + passThread, bob)
+  assert.ok(inbox.messages.some(row => row.id === pass.id && row.interaction === 'football'))
+  await sendBall(alice, { footballReplyTo: pass.id }, 404)
+  await sendBall(eve, { conversationId: newFriend.conversationId, footballReplyTo: pass.id }, 404)
+  await sendBall(bob, { footballReplyTo: 'bad' }, 400)
+  const data = { footballReplyTo: pass.id, clientId: randomUUID() }
+  const [reply1, reply2] = await Promise.all([sendBall(bob, data), sendBall(bob, data)])
+  await sendBall(bob, { footballReplyTo: pass.id }, 409)
+  const afterReceive = await call(passPath + '?conversationId=' + passThread, bob)
+  assert.equal(afterReceive.messages.find(row => row.id === pass.id).footballReplied, true)
+  assert.equal(reply1.id, reply2.id)
+  assert.equal(reply1.footballReplyTo, pass.id)
+  assert.equal(reply1.text, '把球踢回来了')
+  const afterReply = await call(passPath + '?conversationId=' + passThread, alice)
+  assert.equal(afterReply.messages.filter(row => row.footballReplyTo === pass.id).length, 1)
   const visit = await call('/api/pets/social/visit', alice, { conversationId:'legacy-chat-fixture', roleId:'chibi-glasses', visitVersion:2, clientId:randomUUID() })
   assert.equal(visit.roleId, 'chibi-glasses')
   assert.equal(visit.hasVisitArt, undefined)

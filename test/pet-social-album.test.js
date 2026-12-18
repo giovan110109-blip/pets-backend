@@ -1,0 +1,33 @@
+const test=require('node:test'), assert=require('node:assert/strict')
+const model=require('../src/models/petChatMessage'),users=require('../src/models/user')
+const auth=require('../src/services/petAccountService'), friends=require('../src/services/petFriendService')
+test('album filters before paginating, favorites belong to each participant, no unconfirmed export',async t=>{
+ const A='a'.repeat(24), B='b'.repeat(24), id='1'.repeat(24), conversationId='thread';let rel=true
+ t.mock.method(auth,'assertProductAccess',async()=>{})
+ const service=require('../src/services/petSocialService')
+ t.mock.method(friends,'getConversation',async(u,c)=>c===conversationId?{memberIds:[A,B],revision:7}:null)
+ t.mock.method(friends,'canSend',()=>rel);t.mock.method(friends,'otherMember',(p,id)=>id===A?B:A)
+ const q=v=>({lean:async()=>v,select(){return this},limit(){return this},sort(){return this}})
+ t.mock.method(users,'findById',()=>q({status:'active'}))
+ const row={_id:id,thread:conversationId,sender:'admin',createdAt:new Date(),social:{type:'photo',status:'accepted',favoriteSlots:[],friendshipRevision:7,expiresAt:new Date(Date.now()+20000)}}
+ let query,updates=[],resultRows=[row]
+ t.mock.method(model,'find',f=>{query=f;return q(resultRows)})
+ t.mock.method(model,'findOneAndUpdate',(match,op)=>{updates.push([match,op]);if(match['social.status']!==row.social.status)return q(null)
+   const add=op.$addToSet?.['social.favoriteSlots'];row.social.favoriteSlots=add?[...new Set([...row.social.favoriteSlots,add])]:row.social.favoriteSlots.filter(x=>x!==op.$pull['social.favoriteSlots'])
+   return q(row)})
+ const a={_id:A},b={_id:B}
+ let result=await service.album(a,{conversationId,filter:'pending',before:id})
+ assert.equal(query['social.status'],'pending');assert.equal(query['social.friendshipRevision'],7);assert(query['social.expiresAt'].$gt instanceof Date);assert.deepEqual(query._id,{$lt:id})
+ assert.equal((await service.favorite(a,id,{conversationId,enabled:true})).favorite,true)
+ await service.favorite(a,id,{conversationId,enabled:true});assert.equal(row.social.favoriteSlots.length,1)
+ result=await service.album(b,{conversationId,filter:'favorite'})
+ assert.equal(query['social.favoriteSlots'],'pet');assert.equal(result.items[0].favorite,false);assert(!('favoriteSlots' in result.items[0]))
+ assert.equal((await service.favorite(a,id,{conversationId,enabled:false})).favorite,false)
+ resultRows=Array.from({length:17},()=>row);result=await service.album(a,{conversationId,filter:'accepted'});assert.equal(result.items.length,16);assert.equal(result.more,true)
+ row.social.status='pending';assert.equal((await service.album(a,{conversationId})).items[0].canExport,false)
+ await assert.rejects(service.favorite(a,id,{conversationId,enabled:true}),{status:409})
+ rel=false;assert.equal((await service.album(a,{conversationId,filter:'pending'})).items.length,0)
+ await assert.rejects(service.favorite(a,id,{conversationId,enabled:false}),{status:403})
+ await assert.rejects(service.album(a,{conversationId:'other'}),{status:404})
+ await assert.rejects(service.album(a,{conversationId,filter:'invalid'}),{status:400})
+})

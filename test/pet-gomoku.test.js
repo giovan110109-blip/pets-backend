@@ -98,11 +98,28 @@ test('Gomoku: a completed game cannot accept moves and a rematch fences stale re
   assert.equal(game.turn, null)
   assert.deepEqual(game.winningLine, Array.from({ length: 5 }, (_, i) => ({ x: 1 + i, y: 1 })))
   await assert.rejects(store.move(b, a, game.id, game.version, 7, 7), { status: 409 })
-  const next = await store.start(b, a, 7, 7)
-  assert.notEqual(next.id, game.id)
-  assert.equal(next.you, 'black')
-  assert.equal(next.version, 1)
-  await assert.rejects(store.move(a, b, game.id, 1, 8, 8), { status: 404 })
+  await assert.rejects(store.start(b,a,7,7), {status:409})
+  const [one,two]=await Promise.allSettled([
+    store.negotiate(b,a,{gameId:game.id,version:game.version,type:'rematch',decision:'request'}),
+    store.negotiate(a,b,{gameId:game.id,version:game.version,type:'rematch',decision:'request'}),
+  ])
+  assert.equal([one,two].filter(t=>t.status==='fulfilled').length,1)
+  const from=b,to=a,open=await store.get(from,to)
+  assert.equal(open.id,game.id);assert.deepEqual(open.moves,game.moves)
+  const action={gameId:open.id,version:open.version,offerId:open.offer.id,type:'rematch',decision:'accept'}
+  const initiator=open.offer.mine?from:to,other=open.offer.mine?to:from
+  await assert.rejects(store.negotiate(initiator,other,action),{status:403})
+  const next=await store.negotiate(other,initiator,action)
+  assert.notEqual(next.id,game.id)
+  assert.equal(next.you,other===b?'black':'white');assert.deepEqual(next.moves,[])
+  assert.equal(next.version,1);assert.equal(next.invite,undefined)
+  assert.equal((await store.history(a,b)).history[0].id,game.id)
+  assert.equal((await store.history(a,b,game.id)).game.moves.length,game.moves.length)
+  assert.equal((await store.history(outsider,b,game.id)).game,null)
+  assert.equal((await store.history(a,b,next.id)).game,null)
+  await assert.rejects(store.move(a,b,game.id,1,8,8),{status:404})
+  const chess=await store.move(b,a,next.id,1,8,8)
+  assert.equal(chess.moves.length,1)
 })
 
 test('Gomoku: a full board without five is a draw', async () => {
@@ -237,7 +254,8 @@ test('Gomoku: either player can end an accepted game; stale, repeated or competi
     await assert.rejects(store.resign(peer,ender,active.id,3),{status:409})
     await assert.rejects(store.move(a,b,active.id,3,5,5),{status:409})
     assert.equal(notifications.length,3)
-    assert.notEqual((await store.start(ender,peer,4,4)).id,active.id)
+    const invite=await store.negotiate(ender,peer,{gameId:ended.id,version:ended.version,type:'rematch',decision:'request'})
+    assert.notEqual((await store.negotiate(peer,ender,{gameId:invite.id,version:invite.version,type:'rematch',decision:'accept',offerId:invite.offer.id})).id,active.id)
     await assert.rejects(store.resign(ender,peer,active.id,3),{status:404})
   }
   const { store } = state()
@@ -289,4 +307,64 @@ test('guest opens on an empty board, with correct invitation rights and no timeo
   time = new Date(+time+310000)
   assert.equal((await store.notices(a,[pairKey(a,b)]))[0].event,'turn')
   assert.equal((await store.move(a,b,invite.id,2,8,7)).version,3)
+})
+
+test('interrupted settlement, process restart and simultaneous replay send one card without replaying moves', async t => {
+  const {store,rows,collection}=state()
+  const {deliver,replay}=require('../src/services/petResultOutbox')
+  const model=require('../src/models/petChatMessage')
+  const friendship=require('../src/models/petFriendship')
+  const push=require('../src/services/petChatPushService')
+  const {sendGameReminder}=require('../src/services/petGameReminder')
+  let failed=true
+  const cards=new Map()
+  t.mock.method(friendship,'findById',()=>({lean:async()=>({active:true,memberIds:[a,b],blockedBy:[],conversationId:'pet-friends:'+a+':'+b})}))
+  t.mock.method(model,'findOneAndUpdate',({clientId},update)=>({lean:async()=>{
+    if(failed)throw Error('offline')
+    if(!cards.has(clientId))cards.set(clientId,{...update.$setOnInsert,_id:'d'.repeat(24)})
+    return cards.get(clientId)
+  }}))
+  t.mock.method(push,'publish',async()=>{})
+  let game=await store.start(a,b,0,0)
+  game=await store.move(b,a,game.id,1,0,1)
+  game=await store.resign(a,b,game.id,2)
+  const id=pairKey(a,b), e=rows.get(id).pendingResults[0]
+  assert.equal(e.card.outcome,'peer')
+  assert.equal(await deliver(collection,id,e,sendGameReminder),undefined)
+  assert.equal(rows.get(id).pendingResults.length,1)
+  // A new game can begin before delivery. The committed result survives rollover and restart.
+  const offer=await store.negotiate(b,a,{gameId:game.id,version:game.version,type:'rematch',decision:'request'})
+  const accepted=await store.negotiate(a,b,{gameId:offer.id,version:offer.version,type:'rematch',decision:'accept',offerId:offer.offer.id})
+  assert.deepEqual(accepted.moves,[])
+  const next=await store.move(b,a,accepted.id,accepted.version,1,1)
+  const saved=structuredClone(rows.get(id))
+  const recovered={
+    find:()=>({limit:()=>({toArray:async()=>[structuredClone(saved)]})}),
+    updateOne:async(_filter,op)=>{saved.pendingResults=saved.pendingResults.filter(p=>p.key!==op.$pull.pendingResults.key)}
+  }
+  failed=false
+  await Promise.all([replay(recovered,{},a,sendGameReminder),replay(recovered,{},b,sendGameReminder)])
+  assert.equal(cards.size,1); assert.equal(saved.pendingResults.length,0)
+  assert.equal(saved.gameId,next.id); assert.equal(saved.moves.length,1)
+  assert.deepEqual(saved.records[b],{wins:1,losses:0,draws:0})
+})
+
+test('Gomoku: undo/draw require the other player, and expiring a request never changes the board',async()=>{
+  let n=Date.now();const {store,rows}=state(()=>new Date(n))
+  let game=await store.start(a,b,7,7)
+  game=await store.move(b,a,game.id,game.version,8,8)
+  const req=type=>({gameId:game.id,version:game.version,type,decision:'request'})
+  await assert.rejects(store.negotiate(a,b,req('undo')),{status:409})
+  game=await store.negotiate(b,a,req('undo'))
+  assert.equal(game.moves.length,2)
+  const answer={gameId:game.id,version:game.version,type:'undo',offerId:game.offer.id,decision:'accept'}
+  await assert.rejects(store.negotiate(b,a,answer),{status:403})
+  n+=301000;await assert.rejects(store.negotiate(a,b,answer),{status:409})
+  game=await store.negotiate(b,a,req('undo'))
+  game=await store.negotiate(a,b,{...answer,version:game.version,offerId:game.offer.id})
+  assert.equal(game.moves.length,1);assert.equal(game.turn,'white')
+  game=await store.negotiate(a,b,req('draw'))
+  game=await store.negotiate(b,a,{gameId:game.id,version:game.version,type:'draw',offerId:game.offer.id,decision:'accept'})
+  assert.equal(game.status,'draw');assert.equal(game.endReason,'agreed')
+  assert.equal(rows.get(pairKey(a,b)).pendingResults.length,1)
 })

@@ -78,6 +78,7 @@ function view(row, scope, withFrames = false) {
   const status = social.status !== 'pending' ? social.status
     : social.expiresAt <= new Date() ? 'expired' : scope.allowed && social.friendshipRevision === scope.revision ? 'pending' : 'unavailable'
   return { ...basic, pose: social.pose, status, layoutVersion: social.layoutVersion, expiresAt: social.expiresAt,
+    favorite: status === 'accepted' && Boolean(social.favoriteSlots?.includes(scope.sender)),
     canExport: status === 'accepted' && scope.allowed,
     ...(social.finishedAt && { finishedAt: social.finishedAt }),
     ...(withFrames && status === 'accepted' && scope.allowed && {
@@ -102,6 +103,33 @@ async function record(user, { conversationId, id }) {
     .select(scope.allowed ? '+social.visitArt' : '-social.roleFrame -social.partnerFrame').lean()
   if (!row) throw new HttpError('互动不存在', 404)
   return view(row, scope, true)
+}
+
+// Return photos only; filters are applied on the server before pagination, not to the current chat page.
+async function album(user, { conversationId, before, filter = 'all' }) {
+  if (!['all','pending','accepted','favorite'].includes(filter) || before !== undefined && !OBJECT_ID.test(String(before))) throw new HttpError('相册筛选无效', 400)
+  const scope = await getScope(user, conversationId)
+  const base = { thread:scope.thread, 'social.type':'photo' }
+  const match = { ...base, ...(before && {_id:{$lt:before}}) }
+  if (filter === 'pending') Object.assign(match, {'social.status':'pending','social.expiresAt':{$gt:new Date()},'social.friendshipRevision':scope.revision})
+  if (filter === 'accepted' || filter === 'favorite') match['social.status'] = 'accepted'
+  if (filter === 'favorite') match['social.favoriteSlots'] = scope.sender
+  if (!scope.allowed && filter === 'pending') return {items:[],more:false,canInteract:false}
+  const rows = await Messages.find(match).select('-social.roleFrame -social.partnerFrame').sort({_id:-1}).limit(17).lean()
+  return {items:rows.slice(0,16).map(row=>view(row,scope)),more:rows.length>16,canInteract:scope.allowed}
+}
+async function albumCount(user, {conversationId}) {
+  const scope=await getScope(user,conversationId)
+  return {count:await Messages.countDocuments({thread:scope.thread,'social.type':'photo','social.status':'accepted'})}
+}
+async function favorite(user,id,{conversationId,enabled}) {
+  if (typeof enabled!=='boolean' || !OBJECT_ID.test(String(id))) throw new HttpError('收藏参数无效',400)
+  const scope=await getScope(user,conversationId)
+  if(!scope.allowed) throw new HttpError('当前好友关系不可操作',403)
+  const update=enabled?{$addToSet:{'social.favoriteSlots':scope.sender}}:{$pull:{'social.favoriteSlots':scope.sender}}
+  const row=await Messages.findOneAndUpdate({_id:id,thread:scope.thread,'social.type':'photo','social.status':'accepted'},update,{new:true}).select('-social.roleFrame -social.partnerFrame').lean()
+  if(!row) throw new HttpError('只能收藏双方确认的合照',409)
+  return view(row,scope)
 }
 
 async function recent(user) {
@@ -201,4 +229,4 @@ async function respond(user, id, { conversationId, action, roleId, pose, photoVe
   return view(await Messages.findOne(match).lean(), scope)
 }
 
-module.exports = { create, history, recent, record, respond }
+module.exports = { album, albumCount, favorite, create, history, recent, record, respond }

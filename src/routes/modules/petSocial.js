@@ -26,6 +26,9 @@ async function auth(ctx, next) {
 router.get('/capabilities', auth, (ctx) => {
   ctx.body = Response.success({ version: 1, photoVersion: 2, visitVersion: 2, visitArtVersion: 1, visitArtMaxBytes: MAX_VISIT_ART_BYTES })
 })
+router.get('/album', auth, async ctx => {ctx.body=Response.success(await social.album(ctx.state.petUser,ctx.query))})
+router.get('/album/count', auth, async ctx => {ctx.body=Response.success(await social.albumCount(ctx.state.petUser,ctx.query))})
+router.post('/photo/:id/favorite', auth, async ctx => {ctx.body=Response.success(await social.favorite(ctx.state.petUser,ctx.params.id,ctx.request.body ?? {}))})
 router.get('/recent', auth, async (ctx) => {
   ctx.body = Response.success(await social.recent(ctx.state.petUser))
 })

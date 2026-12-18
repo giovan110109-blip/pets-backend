@@ -13,7 +13,7 @@ const push = require('../src/services/petChatPushService')
 test('football uses ordinary private delivery and atomically allows one reply per turn', async (t) => {
   const lean = (value) => ({ lean: async () => value })
   const rows = []
-  const keyMatch = (row, filter) => Object.keys(filter).every(key => row[key] === filter[key])
+  const keyMatch = (row, filter) => Object.keys(filter).every(key => (filter[key]?.$gt ? row[key] > filter[key].$gt : row[key] === filter[key]))
   const find = (filter) => rows.find(row => keyMatch(row, filter))
   t.mock.method(model, 'findOne', (filter) => lean(find(filter)))
   t.mock.method(model, 'exists', async filter => Boolean(find(filter)))
@@ -53,4 +53,8 @@ test('football uses ordinary private delivery and atomically allows one reply pe
   assert.equal(reply.text, '把球踢回来了')
   await assert.rejects(request('pet', { footballReplyTo: pass.id }), { status: 409 })
   assert.equal(rows.length, 2)
+  const older=await request('admin')
+  const newest=await request('admin')
+  await assert.rejects(request('pet',{footballReplyTo:older.id}),{status:409})
+  assert.equal((await request('pet',{footballReplyTo:newest.id})).footballReplyTo,newest.id)
 })

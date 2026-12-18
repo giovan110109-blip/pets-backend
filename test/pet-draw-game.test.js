@@ -64,7 +64,7 @@ test('three distinct attempts finish private rounds and preserve private histori
   Games.findById=()=>query(row)
   Games.findOneAndUpdate=(filter, change)=>{
     if(filter.version !== row.version || row.status !== 'active')return query(null)
-    row={...row,...change.$set,version:row.version+1}
+    row={...row,...change.$set,...(change.$push?.pendingResults && {pendingResults:[...(row.pendingResults||[]),change.$push.pendingResults]}),version:row.version+1}
     return query(row)
   }
   push.publish=async()=>{}
@@ -89,6 +89,8 @@ test('three distinct attempts finish private rounds and preserve private histori
   assert.deepEqual(view.guesses.map(g=>g.answer),['浴缸','沙发','桌子'])
   assert.equal((await guess(direct(guest),'猫砂盆')).guesses.length,3)
   assert.equal(results.length,3)
+  assert.equal(row.pendingResults.length,3); assert.equal(row.pendingResults.at(-1).card.outcome,'peer')
+  assert.equal(new Set(row.pendingResults.map(e=>e.key)).size,3)
   assert.match(results.at(-1),/三次机会已用完.*猫砂盆/)
   row=fresh()
   await guess(direct(guest),'猫厕所')
@@ -113,6 +115,21 @@ test('three distinct attempts finish private rounds and preserve private histori
   assert.deepEqual(results,['答案是「猫砂盆」，1/2 人猜对了。\n群友 +3'])
   assert.equal(view.status,'revealed')
   assert.deepEqual(view.guesses.map(g=>g.correct),[false,false,false,true])
+  // The guesses and scores are committed before messaging. Retrying the stored
+  // intent must not run the guess handler, even after the delivery ACK was lost.
+  const {deliver,replay}=require('../src/services/petResultOutbox')
+  const e=row.pendingResults[0], seen=new Set()
+  const before=structuredClone({version:row.version,guesses:row.guesses,correctBy:row.correctBy,results:toView(row,group(guest)).standings})
+  const collection={
+    find:()=>({limit:()=>({toArray:async()=>[{_id:'group',pendingResults:structuredClone(row.pendingResults)}]})}),
+    updateOne:async(_query,change)=>{row.pendingResults=row.pendingResults.filter(e=>e.key!==change.$pull.pendingResults.key)}
+  }
+  await deliver(collection,'group',e,async()=>{throw Error('offline')})
+  assert.equal(row.pendingResults.length,1)
+  const send=async(_actor,_target,kind,gameId,version)=>{seen.add(kind+':'+gameId+':'+version);return {id:'only-one-card'}}
+  await Promise.all([replay(collection,{},guest,send),replay(collection,{},owner,send)])
+  assert.equal(seen.size,1);assert.equal(row.pendingResults.length,0)
+  assert.deepEqual({version:row.version,guesses:row.guesses,correctBy:row.correctBy,results:toView(row,group(guest)).standings},before)
 })
 
 test('real Mongo plus HTTP: private and group rounds, duplicate start races, notices, reveals and access revocation',
@@ -267,4 +284,32 @@ test('group standings stay hidden until reveal and exclude departed players', ()
   assert.equal(draw._test.toView(game,scope).standings,undefined)
   game.status='revealed'
   assert.deepEqual(draw._test.toView(game,scope).standings.map(s=>[s.userId,s.points,s.earned]),[['b',3,3],['c',2,0]])
+})
+
+test('draw history exposes only joined results and never unrevealed custom answers',()=>{
+  const {toView,drawHistory}=draw._test
+  const round={gameId:'111111111111111111111111',version:5,drawerId:'a',eligibleIds:['b'],strokes:[],
+    customTerm:'火山',hint:'山的一种',correctBy:[],guesses:[],status:'active',updatedAt:new Date(),history:[
+      {id:'2',drawerId:'x',eligibleIds:['y'],term:'secret'},
+      {id:'3',drawerId:'a',eligibleIds:['b'],term:'自行车',eligibleCount:1,correctCount:1}
+    ]}
+  const scope={userId:'b',members:['a','b','x','y'],groupId:'group'}
+  assert.equal(toView(round,scope).term,undefined);assert.equal(toView(round,scope).hint,'山的一种')
+  assert.deepEqual(drawHistory(round,scope).history.map(r=>r.id),['3'])
+  assert.equal(drawHistory(round,scope,'2').game,null)
+  assert.equal(drawHistory(round,scope,'3').game.term,'自行车')
+  assert.equal(drawHistory({...round,status:'revealed'},scope,round.gameId).game.term,'火山')
+})
+
+test('draw next turn is only proposed by old guesser and only approved by other participant',()=>{
+  const {nextTurnPatch}=draw._test
+  const before={version:2,status:'revealed',drawerId:'a',eligibleIds:['b'],guesses:[]}
+  const a={userId:'a',members:['a','b']},b={userId:'b',members:['a','b']}
+  assert.throws(()=>nextTurnPatch(before,a,{version:2,decision:'request'}),{status:409})
+  const ask=nextTurnPatch(before,b,{version:2,decision:'request'})
+  const row={...before,version:3,nextTurn:ask}
+  const answer={version:3,offerId:ask.id,decision:'accept'}
+  assert.throws(()=>nextTurnPatch(row,b,answer),{status:403})
+  assert.throws(()=>nextTurnPatch(row,a,answer,new Date(ask.expiresAt.valueOf()+1)),{status:409})
+  assert.equal(nextTurnPatch(row,a,answer).state,'accepted')
 })

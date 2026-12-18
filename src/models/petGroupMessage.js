@@ -16,6 +16,8 @@ const schema = new mongoose.Schema({
   mentionAll: { type: Boolean, default: undefined },
   mentionIds: { type: [mongoose.Schema.Types.ObjectId], default: undefined },
   createdAt: { type: Date, required: true },
+  recalledAt: Date,
+  replyTo: mongoose.Schema.Types.ObjectId,
   receivedBy: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
   readBy: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
 }, { versionKey: false })

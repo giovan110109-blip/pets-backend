@@ -6,9 +6,21 @@ const schema = new mongoose.Schema({
   peerIds: { type: [String], default: undefined },
   groupId: String,
   drawerId: { type: String, required: true },
+  contestId: String,
+  contestHistory: { type: [mongoose.Schema.Types.Mixed], default: undefined },
+  competition: mongoose.Schema.Types.Mixed,
+  nextTurn: mongoose.Schema.Types.Mixed,
+  endReason: String,
+  customTerm: String,
+  hint: String,
   termId: { type: String, required: true },
   strokes: { type: [mongoose.Schema.Types.Mixed], required: true },
   eligibleIds: { type: [String], required: true },
+  pendingResults: { type: [mongoose.Schema.Types.Mixed], default: undefined },
+  archiveMigrated:Boolean,
+  archivedGame:String,
+  settledAt:Date,
+  history: { type: [mongoose.Schema.Types.Mixed], default: undefined },
   scores: { type: [mongoose.Schema.Types.Mixed], default: [] },
   guesses: { type: [mongoose.Schema.Types.Mixed], default: [] },
   correctBy: { type: [String], default: [] },
@@ -18,4 +30,5 @@ const schema = new mongoose.Schema({
 }, { versionKey: false })
 
 schema.index({ eligibleIds: 1, status: 1, updatedAt: -1 })
+schema.index({ 'pendingResults.audience':1 },{ sparse:true })
 module.exports = mongoose.model('PetDrawGame', schema)

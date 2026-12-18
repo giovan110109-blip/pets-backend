@@ -7,6 +7,7 @@ const friends = require('../../services/petFriendService')
 const groups = require('../../services/petGroupService')
 const rateLimit = require('../../services/petChatRateLimit')
 const quickReminders = require('../../services/petQuickReminderService')
+const details = require('../../services/petChatDetails')
 const push = require('../../services/petChatPushService')
 const { HttpError, Response } = require('../../utils/response')
 
@@ -52,7 +53,10 @@ const toView = (message, scope, replied) => ({
   preset: message.preset,
   createdAt: message.createdAt,
   ...(scope.surface === 'pet' ? { conversationId: scope.thread } : {}),
+  ...(scope.surface === 'pet' && message.sender === scope.sender && UUID.test(message.footballRequestId || message.clientId || '') ?
+    {clientId:message.footballRequestId || message.clientId} : {}),
   ...(message.reminderId ? { reminderId: message.reminderId, reminderAction: message.reminderAction } : {}),
+  ...details.mapDetails(message),
 })
 
 async function footballReplies(rows, resolveScope) {
@@ -115,9 +119,10 @@ async function history(ctx) {
   const { thread, relationship } = scope
   const query = before ? { thread, _id: { $lt: before } } : { thread }
   // 首屏返回双方当前资料，旧消息也能显示当前昵称和头像。
-  const [rows, users] = await Promise.all([
+  const [rows, users, firstUnread] = await Promise.all([
     Messages.find(query).sort({ _id: -1 }).limit(PAGE_SIZE + 1).lean(),
     before ? [] : User.find({ _id: { $in: relationship.memberIds } }).select('username nickname avatar').lean(),
+    before || scope.surface!=='pet' ? null : Messages.findOne({...incomingFor(scope),readAt:null,recalledAt:null}).sort({_id:1}).select('_id').lean(),
   ])
   const replied = await footballReplies(rows.slice(0, PAGE_SIZE), () => scope)
   const data = { messages: rows.slice(0, PAGE_SIZE).reverse().map((row) => toView(row, scope, replied)), more: rows.length > PAGE_SIZE }
@@ -133,6 +138,7 @@ async function history(ctx) {
       }
     }
     data.participants = participants
+    if(firstUnread) data.firstUnread=String(firstUnread._id)
   }
   ctx.body = Response.success(data)
 }
@@ -204,10 +210,10 @@ async function pollAll(ctx, next) {
     $or: actionable, kind, createdAt: { $gte: new Date(actionCutoff - CHAT_ACTION_WINDOW_MS), $lte: new Date(actionCutoff) },
   }).sort({ createdAt: -1, _id: -1 }).limit(PAGE_SIZE).lean() : []
   const syncIds = (kind) => [...new Set((sync?.events ?? []).filter((item) => item.kind === kind).map((item) => item.ref))]
-  const newDirectIds = new Set(syncIds('direct'))
+  const newDirectIds = new Set([...syncIds('direct'),...syncIds('recallDirect')])
   const receiptIds = new Set(syncIds('receipt'))
   const directIds = [...new Set([...newDirectIds, ...receiptIds])]
-  const groupIds = ctx.query.groups === '1' ? syncIds('group') : []
+  const groupIds = ctx.query.groups === '1' ? [...new Set([...syncIds('group'),...syncIds('recallGroup')])] : []
   const [rows, unreadThreads, reminders, hearts, knocks, confirmations, groupPoll, syncDirect, syncGroups, gameNotices] = await Promise.all([
     incoming.length ? Messages.find({ $or: incoming, receivedAt: null }).sort({ _id: 1 }).limit(PAGE_SIZE + 1).lean() : [],
     incoming.length ? Messages.aggregate([{ $match: { $or: incoming, readAt: null } }, { $group: { _id: '$thread', count: { $sum: 1 } } }]) : [],
@@ -288,8 +294,66 @@ async function acknowledge(ctx) {
   ctx.body = Response.success({ unread: Boolean(await Messages.exists({ ...incoming, readAt: null })) })
 }
 
+// Exact lookup by the authenticated sender and scoped thread. Retrying an unknown
+// response must not depend on whether a message is still in the latest history page.
+async function sendStatus(ctx) {
+  const clientId=ctx.query.clientId
+  if(typeof clientId!=='string'||!UUID.test(clientId)) throw new HttpError('发送标识无效',400)
+  if(ctx.state.group){
+    const message=await groups.sendStatus(ctx.state.petUser._id,ctx.state.group,clientId)
+    ctx.body=Response.success({message})
+    return
+  }
+  const scope=ctx.state.chat
+  // The special football reply dedupe key is internal; ordinary chat and reminder
+  // retries use the original UUID stored in the unique thread/sender/clientId key.
+  const row=await Messages.findOne({thread:scope.thread,sender:scope.sender,clientId}).lean()
+  ctx.body=Response.success({message:row?toView(row,scope):null})
+}
+async function searchMessages(ctx){
+  const q=details.searchTerm(ctx.query.q)
+  if(ctx.state.group){
+    ctx.body=Response.success({messages:await groups.search(ctx.state.petUser._id,ctx.state.group,q)})
+    return
+  }
+  const scope=ctx.state.chat
+  const rows=await Messages.find({thread:scope.thread}).sort({_id:-1}).limit(500)
+    .select('_id thread kind sender senderName text createdAt recalledAt replyTo social.type').lean()
+  ctx.body=Response.success({messages:details.searchRows(rows.filter(r=>r.kind==='text'),q).map(row=>toView(row,scope))})
+}
+async function aroundMessage(ctx){
+  const id=ctx.query.id
+  if(!details.validId(id))throw new HttpError('消息位置无效',400)
+  if(ctx.state.group){
+    ctx.body=Response.success({messages:await groups.around(ctx.state.petUser._id,ctx.state.group,id)})
+    return
+  }
+  const scope=ctx.state.chat
+  const target=await Messages.findOne({_id:id,thread:scope.thread}).lean()
+  if(!target)throw new HttpError('当前会话找不到这条消息',404)
+  const thread=scope.thread
+  const [before,after]=await Promise.all([
+    Messages.find({thread,_id:{$lt:id}}).sort({_id:-1}).limit(9).lean(),
+    Messages.find({thread,_id:{$gt:id}}).sort({_id:1}).limit(10).lean()
+  ])
+  ctx.body=Response.success({messages:[...before.reverse(),target,...after].map(row=>toView(row,scope))})
+}
+async function recallMessage(ctx){
+  const id=ctx.request.body?.id
+  if(!details.validId(id))throw new HttpError('消息标识无效',400)
+  if(ctx.state.group){
+    const message=await groups.recallMessage(ctx.state.petUser._id,ctx.state.group,id)
+    ctx.body=Response.success(message)
+    return
+  }
+  const scope=ctx.state.chat
+  if(!friends.canSend(scope.relationship))throw new HttpError('当前会话不可撤回消息',403)
+  const {row,changed}=await details.recall(Messages,{_id:id,thread:scope.thread,sender:scope.sender,kind:'text',social:null})
+  if(changed) await push.publish(scope.relationship.memberIds,'recallDirect',row._id)
+  ctx.body=Response.success(toView(row,scope))
+}
 async function send(ctx) {
-  const { clientId, kind, text, preset, reminderId, reminderRole, mentionIds, mentionAll, footballReplyTo } = ctx.request.body || {}
+  const { clientId, kind, text, preset, reminderId, reminderRole, mentionIds, mentionAll, footballReplyTo, replyTo } = ctx.request.body || {}
   if (typeof clientId !== 'string' || !UUID.test(clientId)) throw new HttpError('发送标识无效', 400)
   const roleReminder = kind === 'reminder' && reminderRole !== undefined && quickReminders.isRoleReminder(reminderId)
   if (reminderRole !== undefined && !roleReminder) throw new HttpError('角色提醒无效', 400)
@@ -297,11 +361,12 @@ async function send(ctx) {
     throw new HttpError('回踢标识无效', 400)
   }
   const replyId = footballReplyTo?.toLowerCase()
+  if(replyTo!==undefined&&(kind!=='text'||!details.validId(replyTo)))throw new HttpError('只能引用当前会话中的普通消息',400)
   if (ctx.state.group) {
     if (kind === 'football') throw new HttpError('踢足球仅支持好友私聊', 400)
     if (roleReminder) throw new HttpError('角色提醒仅支持好友私聊', 400)
     if (kind === 'knock') throw new HttpError('敲敲仅支持好友私聊', 400)
-    ctx.body = Response.success(await groups.send(ctx.state.petUser, ctx.state.group, { clientId, kind, text, preset, reminderId, mentionIds, mentionAll }))
+    ctx.body = Response.success(await groups.send(ctx.state.petUser, ctx.state.group, { clientId, kind, text, preset, reminderId, mentionIds, mentionAll, replyTo }))
     return
   }
   const { thread, sender, user, relationship, surface } = ctx.state.chat
@@ -333,8 +398,9 @@ async function send(ctx) {
   const existing = await Messages.findOne(identity).lean()
   const reminderRef = kind === 'reminder' ? reminderId : undefined
   if (existing) {
+    if(existing.recalledAt&&kind==='text'){ctx.body=Response.success(toView(existing,ctx.state.chat));return}
     if (replyId && existing.footballRequestId !== clientId) throw new HttpError('这次传球已经回踢', 409)
-    if (existing.kind !== kind || (kind === 'football' && String(existing.footballReplyTo || '') !== (replyId || '')) || ((kind === 'text' || personalReminder || roleReminder) && existing.text !== content) ||
+    if (existing.kind !== kind || String(existing.replyTo||'')!==String(replyTo||'') || (kind === 'football' && String(existing.footballReplyTo || '') !== (replyId || '')) || ((kind === 'text' || personalReminder || roleReminder) && existing.text !== content) ||
       (roleReminder && existing.reminderAction?.roleKey !== reminderRole) ||
       (kind === 'reminder' && (existing.reminderId !== reminderRef || existing.preset !== preset))) {
       throw new HttpError('发送标识已经用于另一条消息', 409)
@@ -353,14 +419,16 @@ async function send(ctx) {
   if (reminderRef && !reminder) throw new HttpError('提醒未发布或不可用', 404)
   // 回查发送权限，避免在读取配置或校验收件人时已移除/拉黑仍可提交。
   if (!friends.canSend(await friends.getConversation(user._id, thread) || {})) throw new HttpError('当前好友关系不可发送消息', 403)
+  if(replyTo&&!await Messages.exists({thread,_id:replyTo,kind:'text',recalledAt:null,social:null}))throw new HttpError('引用的消息已撤回或不可见',404)
   if (replyId && !await Messages.exists({ ...incomingFor(ctx.state.chat), kind: 'football', _id: replyId })) {
     throw new HttpError('没有找到能回踢的传球', 404)
   }
+  if (replyId && await Messages.exists({thread,kind:'football',_id:{$gt:replyId}})) throw new HttpError('已有更新的传球，这次来球已失效', 409)
   await rateLimit.reserve({ senderId: String(user._id), recipientId: String(recipientId), conversationId: thread, clientId: identity.clientId, kind })
   const senderName = user.nickname || user.username || '桌宠'
   const entry = {
     ...identity, senderName, kind, createdAt: new Date(),
-    ...(kind === 'text' ? { text: content } : {}),
+    ...(kind === 'text' ? { text: content,...(replyTo ? {replyTo} : {}) } : {}),
     ...(kind === 'football' ? { text: replyId ? '把球踢回来了' : '传球给你', ...(replyId ? { footballReplyTo: replyId, footballRequestId: clientId } : {}) } : {}),
     ...(reminder ? { reminderId: reminderRef, text: reminder.text, ...(reminder.action ? { reminderAction: reminder.action } : {}) }
       : personalReminder ? { text: content } : kind === 'reminder' ? { preset, text: PRESETS[preset] } : {}),
@@ -374,7 +442,8 @@ async function send(ctx) {
     if (!message) throw error
   }
   if (replyId && message.footballRequestId !== clientId) throw new HttpError('这次传球已经回踢', 409)
-  if (message.kind !== entry.kind || message.preset !== entry.preset || message.reminderId !== entry.reminderId ||
+  if(message.recalledAt&&kind==='text'){ctx.body=Response.success(toView(message,ctx.state.chat));return}
+  if (String(message.replyTo||'')!==String(replyTo||'') || message.kind !== entry.kind || message.preset !== entry.preset || message.reminderId !== entry.reminderId ||
       (kind === 'football' && String(message.footballReplyTo || '') !== (replyId || '')) ||
       ((kind === 'text' || personalReminder || roleReminder) && message.text !== entry.text) ||
       (roleReminder && message.reminderAction?.roleKey !== reminderRole)) {
@@ -407,6 +476,12 @@ async function confirmReminder(ctx) {
 for (const [side, prefix] of [['admin', '/api/admin/pet-chat'], ['pet', '/api/pets/chat']]) {
   const guards = side === 'admin' ? [requireAdminPermission('admin.pet-chat.read'), scopeFor(side)] : [petUser, scopeFor(side)]
   router.get(prefix + '/messages', ...guards, history)
+  if (side === 'pet') {
+    router.get(prefix + '/message-status', ...guards, sendStatus)
+    router.get(prefix + '/message-search', ...guards, searchMessages)
+    router.get(prefix + '/message-around', ...guards, aroundMessage)
+    router.post(prefix + '/message-recall', ...guards, recallMessage)
+  }
   router.post(prefix + '/messages', ...guards, async (ctx) => {
     try {
       await send(ctx)
@@ -430,7 +505,7 @@ router.get(friendPrefix, petUser, async (ctx) => {
     ctx.query.groups === '1' ? groups.list(userId, directory) : null,
     ctx.query.groups === '1' ? groups.listInvitations(userId, directory) : null,
   ])
-  ctx.body = Response.success({ ...list, interactions: true, friendProfiles: true, personalReminderVersion: 1, roleReminderVersion: 2, gamesVersion: 1, gameInviteVersion: 1, footballVersion: 1,
+  ctx.body = Response.success({ ...list, chatDetailVersion:1, interactions: true, friendProfiles: true, personalReminderVersion: 1, roleReminderVersion: 2, gamesVersion: 1, gameInviteVersion: 1, footballVersion: 1,
     ...(push.isEnabled() ? { pushVersion: 1 } : {}),
     ...(groupList ? { groups: groupList, groupInvitations, mentionsVersion: 1, mentionAllVersion: 1 } : {}) })
 })
@@ -490,3 +565,5 @@ router.post(groupPrefix + '/:id/leave', petUser, async (ctx) => {
 })
 
 module.exports = router
+module.exports._sendStatus = sendStatus
+module.exports._messageDetails={searchMessages,aroundMessage,recallMessage}

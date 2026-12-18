@@ -5,6 +5,7 @@ const Friendship = require('../models/petFriendship')
 const User = require('../models/user')
 const friends = require('./petFriendService')
 const push = require('./petChatPushService')
+const details = require('./petChatDetails')
 const { assertProductAccess } = require('./petAccountService')
 const chatRateLimit = require('./petChatRateLimit')
 const { HttpError } = require('../utils/response')
@@ -32,8 +33,10 @@ const messageView = (row, userId) => ({
   senderId: String(row.senderId), senderName: row.senderName,
   text: row.text, seq: row.seq, createdAt: row.createdAt,
   ...(row.kind === 'reminder' ? { gameNotice: true, gameId: row.gameId, gameKind: row.gameKind, gameResult: row.gameResult, gameOutcome: row.gameOutcome, gameLeader: row.gameLeader } : {}),
+  ...(String(row.senderId) === String(userId) && typeof row.clientId === 'string' ? {clientId:row.clientId} : {}),
   ...(row.mentionAll === true ? { mentionAll: true } : {}),
   ...(row.mentionIds?.length ? { mentionIds: row.mentionIds.map(String) } : {}),
+  ...details.mapDetails(row),
 })
 
 async function summaries(groups, userId) {
@@ -260,6 +263,33 @@ async function leave(userId, groupId) {
   throw new HttpError('群聊成员刚刚发生变化，请重试', 409)
 }
 
+async function sendStatus(userId,group,clientId){
+  const row=await Messages.findOne({...visibility(group,userId),senderId:userId,clientId}).lean()
+  return row ? messageView(row,userId) : null
+}
+async function search(userId,group,q){
+  const rows=await Messages.find(visibility(group,userId)).sort({seq:-1}).limit(500).lean()
+  return details.searchRows(rows,q).map(row=>messageView(row,userId))
+}
+async function around(userId,group,id){
+  const scope=visibility(group,userId)
+  const target=await Messages.findOne({...scope,_id:id}).lean()
+  if(!target)throw new HttpError('当前群聊找不到这条消息',404)
+  const [before,after]=await Promise.all([
+    Messages.find({...scope,seq:{...scope.seq,$lt:target.seq}}).sort({seq:-1}).limit(9).lean(),
+    Messages.find({...scope,seq:{$gt:Math.max(target.seq,scope.seq.$gt)}}).sort({seq:1}).limit(10).lean()
+  ])
+  return [...before.reverse(),target,...after].map(row=>messageView(row,userId))
+}
+async function recallMessage(userId,group,id){
+  const scope=visibility(group,userId)
+  if(!await Group.exists({...memberFilter(group._id,userId),members:{$elemMatch:{userId,joinedAfter:scope.seq.$gt}}})){
+    throw new HttpError('群聊不存在或当前账号没有权限',404)
+  }
+  const {row,changed}=await details.recall(Messages,{...scope,_id:id,senderId:userId,kind:{$ne:'reminder'}})
+  if(changed)await push.publish(group.members.map(m=>m.userId),'recallGroup',row._id)
+  return messageView(row,userId)
+}
 async function history(userId, group, before) {
   const filter = visibility(group, userId)
   if (before) {
@@ -267,8 +297,13 @@ async function history(userId, group, before) {
     if (!cursor) throw new HttpError('消息位置无效', 404)
     filter.seq.$lt = cursor.seq
   }
-  const rows = await Messages.find(filter).sort({ seq: -1 }).limit(PAGE_SIZE + 1).lean()
-  return { messages: rows.slice(0, PAGE_SIZE).reverse().map((row) => messageView(row, userId)), more: rows.length > PAGE_SIZE }
+  const [rows,firstUnread]=await Promise.all([
+    Messages.find(filter).sort({seq:-1}).limit(PAGE_SIZE+1).lean(),
+    before?null:Messages.findOne({...filter,senderId:{$ne:userId},readBy:{$ne:userId},recalledAt:null}).sort({seq:1}).select('_id').lean()
+  ])
+  return {messages:rows.slice(0,PAGE_SIZE).reverse().map(row=>messageView(row,userId)),more:rows.length>PAGE_SIZE,
+    ...(firstUnread?{firstUnread:String(firstUnread._id)}:{})}
+
 }
 
 // 按当前群成员及其加入边界读取增量记录，不信任增量队列的历史成员快照。
@@ -293,9 +328,10 @@ async function allMentionIds(current, senderId) {
   return others.filter(id => !excluded.has(mentionPair(senderId, id))).sort()
 }
 
-async function send(user, group, { clientId, kind, text, preset, reminderId, mentionIds, mentionAll, gameId, gameKind, gameResult, gameOutcome, gameLeader }, gameReminder = false) {
+async function send(user, group, { clientId, kind, text, preset, reminderId, mentionIds, mentionAll, replyTo, gameId, gameKind, gameResult, gameOutcome, gameLeader }, gameReminder = false) {
   if (kind !== (gameReminder ? 'reminder' : 'text') || preset !== undefined || reminderId !== undefined ||
       gameReminder && (mentionIds !== undefined || mentionAll !== undefined)) throw new HttpError('群聊目前只支持文字消息', 400)
+  if(replyTo!==undefined&&(gameReminder||!details.validId(replyTo)))throw new HttpError('只能引用当前群聊中的文字消息',400)
   const content = typeof text === 'string' ? text.trim() : ''
   if (!content || content.length > 500) throw new HttpError('消息需要填写 1 到 500 个字符', 400)
   const senderId = String(user._id)
@@ -317,6 +353,7 @@ async function send(user, group, { clientId, kind, text, preset, reminderId, men
   let audience
   if (message && message.seq <= filter.seq.$gt) throw new HttpError('发送标识已用于上次加入群聊时的消息', 409)
   if (!message) {
+    if(replyTo&&!await Messages.exists({...filter,_id:replyTo,kind:{$ne:'reminder'},recalledAt:null}))throw new HttpError('引用的消息已撤回或不可见',404)
     if (mentions.some((id) => !memberOf(group, id))) throw new HttpError('被提及的用户已不在群聊', 400)
     if (mentions.length && await Friendship.exists({
       _id: { $in: mentions.map((id) => mentionPair(senderId, id)) }, 'blockedBy.0': { $exists: true },
@@ -334,7 +371,7 @@ async function send(user, group, { clientId, kind, text, preset, reminderId, men
     const recipients = all ? await allMentionIds(current, senderId) : mentions
     try {
       message = await Messages.findOneAndUpdate(identity, { $setOnInsert: {
-        ...identity, seq: current.lastSeq, text: content,
+        ...identity, seq: current.lastSeq, text: content,...(replyTo?{replyTo}:{}),
         ...(gameReminder ? {kind:'reminder',gameId,gameKind,gameResult,gameOutcome,gameLeader} : {}),
         ...(all ? { mentionAll: true } : {}),
         ...(recipients.length ? { mentionIds: recipients } : {}),
@@ -347,8 +384,9 @@ async function send(user, group, { clientId, kind, text, preset, reminderId, men
     }
     if (message.seq <= filter.seq.$gt) throw new HttpError('发送标识已用于上次加入群聊时的消息', 409)
   }
+  if(message.recalledAt&&!gameReminder)return messageView(message,user._id)
   const priorMentions = (message.mentionIds || []).map(String).sort()
-  if (message.text !== content || (message.kind === 'reminder') !== gameReminder || (message.mentionAll === true) !== all ||
+  if (String(message.replyTo||'')!==String(replyTo||'') || message.text !== content || (message.kind === 'reminder') !== gameReminder || (message.mentionAll === true) !== all ||
       (!all && (priorMentions.length !== mentions.length || mentions.some((id, index) => id !== priorMentions[index])))) {
     throw new HttpError('发送标识已经用于另一条消息', 409)
   }
@@ -408,4 +446,4 @@ async function poll(userId) {
   }
 }
 
-module.exports = { PREFIX, isGroupId, list, groupFor, sharedGroup, create, invite, listInvitations, respondInvitation, leave, history, syncMessages, send, sendGameReminder: (user,group,args) => send(user,group,args,true), acknowledge, poll }
+module.exports = { PREFIX, isGroupId, list, groupFor, sharedGroup, create, invite, listInvitations, respondInvitation, leave, history, syncMessages, sendStatus, search, around, recallMessage, send, sendGameReminder: (user,group,args) => send(user,group,args,true), acknowledge, poll }

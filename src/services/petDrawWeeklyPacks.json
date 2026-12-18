@@ -1,0 +1,330 @@
+[
+  {
+    "weekOf": "2026-12-18",
+    "terms": [
+      {
+        "label": "冰格",
+        "alternatives": [
+          "制冰格"
+        ],
+        "category": "日用品",
+        "difficulty": "easy",
+        "sketchCue": "带有规则方凹槽的长方形托盘"
+      },
+      {
+        "label": "招潮蟹",
+        "alternatives": [
+          "大螯招潮蟹"
+        ],
+        "category": "动物",
+        "difficulty": "normal",
+        "sketchCue": "一只大螯高举一只小螯着地"
+      },
+      {
+        "label": "冰壶",
+        "alternatives": [
+          "冰上冰壶"
+        ],
+        "category": "交通与运动",
+        "difficulty": "normal",
+        "sketchCue": "矮圆石壶顶端有弯把手"
+      },
+      {
+        "label": "华夫饼",
+        "alternatives": [
+          "格子松饼"
+        ],
+        "category": "美食",
+        "difficulty": "easy",
+        "sketchCue": "方格纹的饼叠放在盘上"
+      }
+    ]
+  },
+  {
+    "weekOf": "2026-12-25",
+    "terms": [
+      {
+        "label": "沙锤",
+        "alternatives": [
+          "沙槌"
+        ],
+        "category": "学习与娱乐",
+        "difficulty": "easy",
+        "sketchCue": "两个带短柄的椭圆响器"
+      },
+      {
+        "label": "开椰器",
+        "alternatives": [
+          "椰子开孔器"
+        ],
+        "category": "日用品",
+        "difficulty": "normal",
+        "sketchCue": "顶端是握柄底部是空心尖管"
+      },
+      {
+        "label": "雨量筒",
+        "alternatives": [
+          "测雨筒"
+        ],
+        "category": "自然与建筑",
+        "difficulty": "normal",
+        "sketchCue": "雨水落入标有刻度的圆筒"
+      },
+      {
+        "label": "锯鳐",
+        "alternatives": [
+          "锯鱼"
+        ],
+        "category": "动物",
+        "difficulty": "hard",
+        "sketchCue": "扁平鱼身前有长而带齿的吻"
+      }
+    ]
+  },
+  {
+    "weekOf": "2027-01-01",
+    "terms": [
+      {
+        "label": "踢踏鞋",
+        "alternatives": [
+          "踢踏舞鞋"
+        ],
+        "category": "学习与娱乐",
+        "difficulty": "normal",
+        "sketchCue": "鞋底前掌与后跟各有一块金属片"
+      },
+      {
+        "label": "鸟巢箱",
+        "alternatives": [
+          "鸟屋"
+        ],
+        "category": "自然与建筑",
+        "difficulty": "easy",
+        "sketchCue": "屋顶下的圆形入口停着一只鸟"
+      },
+      {
+        "label": "蝴蝶酥",
+        "alternatives": [
+          "蝴蝶形酥饼"
+        ],
+        "category": "美食",
+        "difficulty": "easy",
+        "sketchCue": "酥饼两边卷成对称翅膀"
+      },
+      {
+        "label": "压蒜器",
+        "alternatives": [
+          "蒜泥压榨器"
+        ],
+        "category": "日用品",
+        "difficulty": "normal",
+        "sketchCue": "一对长柄合拢将蒜压过小孔"
+      }
+    ]
+  },
+  {
+    "weekOf": "2027-01-08",
+    "terms": [
+      {
+        "label": "穿山甲",
+        "alternatives": [
+          "鲮鲤"
+        ],
+        "category": "动物",
+        "difficulty": "hard",
+        "sketchCue": "背披鳞片尾巴很长前爪弯曲"
+      },
+      {
+        "label": "接力棒",
+        "alternatives": [
+          "田径接力棒"
+        ],
+        "category": "交通与运动",
+        "difficulty": "easy",
+        "sketchCue": "两只手交接短圆棒"
+      },
+      {
+        "label": "熔岩蛋糕",
+        "alternatives": [
+          "流心巧克力蛋糕"
+        ],
+        "category": "美食",
+        "difficulty": "normal",
+        "sketchCue": "小圆蛋糕切口流出巧克力"
+      },
+      {
+        "label": "窗刮",
+        "alternatives": [
+          "玻璃刮水器"
+        ],
+        "category": "日用品",
+        "difficulty": "normal",
+        "sketchCue": "横向橡胶刮条下连一根手柄"
+      }
+    ]
+  },
+  {
+    "weekOf": "2027-01-15",
+    "terms": [
+      {
+        "label": "跳马器械",
+        "alternatives": [
+          "体操跳马"
+        ],
+        "category": "交通与运动",
+        "difficulty": "hard",
+        "sketchCue": "矮宽台面下有独柱旁边配跳板"
+      },
+      {
+        "label": "排箫",
+        "alternatives": [
+          "排管箫"
+        ],
+        "category": "学习与娱乐",
+        "difficulty": "easy",
+        "sketchCue": "一排竹管从长到短依次排列"
+      },
+      {
+        "label": "风向袋",
+        "alternatives": [
+          "风向标袋"
+        ],
+        "category": "自然与建筑",
+        "difficulty": "normal",
+        "sketchCue": "红白相间的筒袋系在高杆顶端"
+      },
+      {
+        "label": "纸胶带座",
+        "alternatives": [
+          "胶带切割座"
+        ],
+        "category": "日用品",
+        "difficulty": "easy",
+        "sketchCue": "基座上一卷胶带向锯齿端拉开"
+      }
+    ]
+  },
+  {
+    "weekOf": "2027-01-22",
+    "terms": [
+      {
+        "label": "海鹦",
+        "alternatives": [
+          "海鹦鸟"
+        ],
+        "category": "动物",
+        "difficulty": "easy",
+        "sketchCue": "黑背白腹的大头海鸟有彩色三角喙"
+      },
+      {
+        "label": "越野滑雪杖",
+        "alternatives": [
+          "越野雪杖"
+        ],
+        "category": "交通与运动",
+        "difficulty": "normal",
+        "sketchCue": "两支尖杖各有雪托和腕带"
+      },
+      {
+        "label": "针线包",
+        "alternatives": [
+          "缝纫包"
+        ],
+        "category": "日用品",
+        "difficulty": "normal",
+        "sketchCue": "小袋打开露出线轴和针"
+      },
+      {
+        "label": "鲷鱼烧",
+        "alternatives": [
+          "鲷烧"
+        ],
+        "category": "美食",
+        "difficulty": "easy",
+        "sketchCue": "鱼形点心表面有鱼鳞和眼睛"
+      }
+    ]
+  },
+  {
+    "weekOf": "2027-01-29",
+    "terms": [
+      {
+        "label": "潮汐池",
+        "alternatives": [
+          "潮池"
+        ],
+        "category": "自然与建筑",
+        "difficulty": "hard",
+        "sketchCue": "岩石凹坑内积着海水和小海星"
+      },
+      {
+        "label": "黏毛滚筒",
+        "alternatives": [
+          "粘毛器"
+        ],
+        "category": "日用品",
+        "difficulty": "easy",
+        "sketchCue": "带手柄的黏纸滚筒压在衣服上"
+      },
+      {
+        "label": "定音鼓",
+        "alternatives": [
+          "锅鼓"
+        ],
+        "category": "学习与娱乐",
+        "difficulty": "normal",
+        "sketchCue": "一面鼓张在大铜锅形鼓身之上"
+      },
+      {
+        "label": "独轮车",
+        "alternatives": [
+          "单轮自行车"
+        ],
+        "category": "交通与运动",
+        "difficulty": "normal",
+        "sketchCue": "一个车轮上方直接接座垫与脚踏"
+      }
+    ]
+  },
+  {
+    "weekOf": "2027-02-05",
+    "terms": [
+      {
+        "label": "磁性书签",
+        "alternatives": [
+          "磁吸书签"
+        ],
+        "category": "日用品",
+        "difficulty": "easy",
+        "sketchCue": "折叠书签夹在书页顶端"
+      },
+      {
+        "label": "火焰冰淇淋",
+        "alternatives": [
+          "火烧冰淇淋"
+        ],
+        "category": "美食",
+        "difficulty": "normal",
+        "sketchCue": "白色冰淇淋外壳顶部冒出火焰"
+      },
+      {
+        "label": "琴鸟",
+        "alternatives": [
+          "琴尾鸟"
+        ],
+        "category": "动物",
+        "difficulty": "normal",
+        "sketchCue": "地面鸟张开像竖琴的大尾羽"
+      },
+      {
+        "label": "浑天仪",
+        "alternatives": [
+          "古代浑天仪"
+        ],
+        "category": "学习与娱乐",
+        "difficulty": "hard",
+        "sketchCue": "交错经纬圆环包住倾斜的轴"
+      }
+    ]
+  }
+]

@@ -28,7 +28,7 @@ async function publish(recipients, kind, id) {
   const ids = [...new Set(recipients.map(String))]
   if (!validIds(ids)) return
   const ref = String(id)
-  if (!['direct', 'group', 'receipt', 'dirty', 'directory', 'social'].includes(kind) || !/^[a-f0-9]{24}$/.test(ref)) return
+  if (!['direct', 'group', 'receipt', 'dirty', 'directory', 'social', 'recallDirect', 'recallGroup'].includes(kind) || !/^[a-f0-9]{24}$/.test(ref)) return
   const save = async (account) => {
     const events = { $ifNull: ['$events', []] }
     const prior = { $ifNull: ['$revision', 0] }

@@ -6,6 +6,7 @@ const User = require('../models/user')
 const friends = require('./petFriendService')
 const push = require('./petChatPushService')
 const details = require('./petChatDetails')
+const unreadSummary = require('./petUnreadSummary')
 const { assertProductAccess } = require('./petAccountService')
 const chatRateLimit = require('./petChatRateLimit')
 const { HttpError } = require('../utils/response')
@@ -409,10 +410,10 @@ async function acknowledge(userId, group, { received, readThrough, includeMentio
   const unreadQuery = { ...incoming, readBy: { $ne: userId } }
   if (includeMentions) {
     const [summary] = await Messages.aggregate([{ $match: unreadQuery }, {
-      $group: { _id: null, unreadCount: { $sum: 1 }, mentionedUnread: unreadMention(userId) },
+      $group: { _id: null, unreadCount: { $sum: 1 }, mentionedUnread: unreadMention(userId), ...unreadSummary.fields(true) },
     }])
     const unreadCount = summary?.unreadCount || 0
-    return { unread: unreadCount > 0, unreadCount, mentionedUnread: summary?.mentionedUnread === true }
+    return { unread: unreadCount > 0, unreadCount, mentionedUnread: summary?.mentionedUnread === true, ...unreadSummary.view(summary) }
   }
   const unreadCount = await Messages.countDocuments(unreadQuery)
   return { unread: unreadCount > 0, unreadCount }
@@ -428,7 +429,7 @@ async function poll(userId) {
   const [rows, unread, latest] = await Promise.all([
     Messages.find({ ...scope, receivedBy: scope.senderId }).sort({ _id: 1 }).limit(PAGE_SIZE + 1).lean(),
     Messages.aggregate([{ $match: unreadQuery }, { $group: { _id: '$groupId', count: { $sum: 1 },
-      mentionedUnread: unreadMention(recipientId),
+      mentionedUnread: unreadMention(recipientId), ...unreadSummary.fields(true),
     } }]),
     // 不以分配出的 lastSeq 为准：并发重试可能留下没有消息的序号。
     Promise.all(filters.map((filter) => Messages.findOne(filter).sort({ seq: -1 }).select('seq').lean())),
@@ -440,7 +441,7 @@ async function poll(userId) {
       const count = counts.get(String(group._id))
       const unreadCount = count?.count || 0
       return { conversationId: idFor(group._id), unread: unreadCount > 0, unreadCount,
-        latestSeq: latest[index]?.seq || 0, mentionedUnread: count?.mentionedUnread === true }
+        latestSeq: latest[index]?.seq || 0, mentionedUnread: count?.mentionedUnread === true, ...unreadSummary.view(count) }
     }),
     more: rows.length > PAGE_SIZE,
   }

@@ -9,6 +9,7 @@ const rateLimit = require('../../services/petChatRateLimit')
 const quickReminders = require('../../services/petQuickReminderService')
 const details = require('../../services/petChatDetails')
 const push = require('../../services/petChatPushService')
+const unreadSummary = require('../../services/petUnreadSummary')
 const { HttpError, Response } = require('../../utils/response')
 
 const router = new Router()
@@ -216,7 +217,7 @@ async function pollAll(ctx, next) {
   const groupIds = ctx.query.groups === '1' ? [...new Set([...syncIds('group'),...syncIds('recallGroup')])] : []
   const [rows, unreadThreads, reminders, hearts, knocks, confirmations, groupPoll, syncDirect, syncGroups, gameNotices] = await Promise.all([
     incoming.length ? Messages.find({ $or: incoming, receivedAt: null }).sort({ _id: 1 }).limit(PAGE_SIZE + 1).lean() : [],
-    incoming.length ? Messages.aggregate([{ $match: { $or: incoming, readAt: null } }, { $group: { _id: '$thread', count: { $sum: 1 } } }]) : [],
+    incoming.length ? Messages.aggregate([{ $match: { $or: incoming, readAt: null } }, { $group: { _id: '$thread', count: { $sum: 1 }, ...unreadSummary.fields(false) } }]) : [],
     recentActions('reminder'),
     recentActions('heart'),
     recentActions('knock'),
@@ -230,7 +231,7 @@ async function pollAll(ctx, next) {
   ])
   const drawProgress = ctx.query.drawProgress === '1' && groupPoll?.conversations?.length
     ? await drawGame.groupProgress(user._id,groupPoll.conversations).catch(() => undefined) : undefined
-  const unread = new Map(unreadThreads.map((row) => [row._id, row.count]))
+  const unread = new Map(unreadThreads.map((row) => [row._id, row]))
   const replied = await footballReplies([...rows.slice(0, PAGE_SIZE), ...syncDirect], (row) => scopes.get(row.thread))
   const view = (row) => toView(row, scopes.get(row.thread), replied)
   const changedReceipts = new Map(confirmations.map((row) => [String(row._id), row]))
@@ -255,7 +256,7 @@ async function pollAll(ctx, next) {
         }), ...syncGroups] },
     } : {}),
     conversations: [
-      ...[...scopes.keys()].map((conversationId) => ({ conversationId, unread: unread.has(conversationId), unreadCount: unread.get(conversationId) || 0 })),
+      ...[...scopes.keys()].map((conversationId) => ({ conversationId, unread: unread.has(conversationId), unreadCount: unread.get(conversationId)?.count || 0, ...unreadSummary.view(unread.get(conversationId)) })),
       ...(groupPoll?.conversations || []),
     ],
     incomingRequests: pairs.filter((pair) => pair.requestStatus === 'pending' &&
@@ -287,8 +288,10 @@ async function acknowledge(ctx) {
   ])
   if (readThrough && ctx.request.body?.syncRead === true) await push.publish([ctx.state.chat.user._id], 'dirty', readThrough)
   if (ctx.state.chat.surface === 'pet' && ctx.request.body?.conversationId !== undefined) {
-    const unreadCount = await Messages.countDocuments({ ...incoming, readAt: null })
-    ctx.body = Response.success({ unread: unreadCount > 0, unreadCount })
+    const [summary] = await Messages.aggregate([{ $match: { ...incoming, readAt: null } },
+      { $group: { _id: null, count: { $sum: 1 }, ...unreadSummary.fields(false) } }])
+    const unreadCount = summary?.count || 0
+    ctx.body = Response.success({ unread: unreadCount > 0, unreadCount, ...unreadSummary.view(summary) })
     return
   }
   ctx.body = Response.success({ unread: Boolean(await Messages.exists({ ...incoming, readAt: null })) })

@@ -33,16 +33,20 @@ const PRESETS = {
 
 // 旧消息继续使用线程内的固定槽位；桌宠端则按当前账号映射成自己/对方。
 const publicSlot = (scope, slot) => scope.surface === 'admin' ? slot : slot === scope.sender ? 'pet' : 'admin'
-const toView = (message, scope) => ({
+const toView = (message, scope, replied) => ({
   id: String(message._id),
   sender: publicSlot(scope, message.sender),
   senderId: String(scope.relationship.memberIds[message.sender === 'admin' ? 0 : 1]),
   senderName: message.senderName,
   // 旧桌宠和后台按普通文本显示敲敲，新桌宠读取 interaction 播放专属动作。
-  kind: message.kind === 'knock' ? 'text' : message.kind,
+  kind: ['knock', 'football'].includes(message.kind) ? 'text' : message.kind,
   text: message.kind === 'knock' ? '敲敲你' : message.text,
   ...(message.kind === 'knock' && scope.surface === 'pet' ? { interaction: 'knock' } : {}),
   ...(scope.surface === 'pet' && message.kind === 'reminder' && message.gameNotice === true ? { gameNotice: true } : {}),
+  ...(message.kind === 'football' && scope.surface === 'pet' ? {
+    interaction: 'football', ...(message.sender !== scope.sender && replied ? { footballReplied: replied.has(String(message._id)) } : {}),
+    ...(message.footballReplyTo ? { footballReplyTo: String(message.footballReplyTo) } : {}),
+  } : {}),
   ...(scope.surface === 'pet' && ['visit', 'photo'].includes(message.social?.type) ? { social: message.social.type } : {}),
   ...(message.confirmedAt ? { confirmedAt: message.confirmedAt } : {}),
   preset: message.preset,
@@ -50,6 +54,22 @@ const toView = (message, scope) => ({
   ...(scope.surface === 'pet' ? { conversationId: scope.thread } : {}),
   ...(message.reminderId ? { reminderId: message.reminderId, reminderAction: message.reminderAction } : {}),
 })
+
+async function footballReplies(rows, resolveScope) {
+  const lookup = new Map()
+  for (const row of rows) {
+    if (row.kind !== 'football') continue
+    const scope = resolveScope(row)
+    if (!scope || scope.surface !== 'pet' || scope.sender === row.sender) continue
+    const key = JSON.stringify([scope.thread, scope.sender])
+    const filter = lookup.get(key) || { thread: scope.thread, sender: scope.sender, clientId: { $in: [] } }
+    filter.clientId.$in.push('football-reply:' + row._id)
+    lookup.set(key, filter)
+  }
+  if (!lookup.size) return new Set()
+  const found = await Messages.find({ $or: [...lookup.values()] }).select('footballReplyTo').lean()
+  return new Set(found.map(row => String(row.footballReplyTo)))
+}
 
 async function petUser(ctx, next) {
   ctx.set('Cache-Control', 'private, no-store')
@@ -99,7 +119,8 @@ async function history(ctx) {
     Messages.find(query).sort({ _id: -1 }).limit(PAGE_SIZE + 1).lean(),
     before ? [] : User.find({ _id: { $in: relationship.memberIds } }).select('username nickname avatar').lean(),
   ])
-  const data = { messages: rows.slice(0, PAGE_SIZE).reverse().map((row) => toView(row, scope)), more: rows.length > PAGE_SIZE }
+  const replied = await footballReplies(rows.slice(0, PAGE_SIZE), () => scope)
+  const data = { messages: rows.slice(0, PAGE_SIZE).reverse().map((row) => toView(row, scope, replied)), more: rows.length > PAGE_SIZE }
   if (!before) {
     const participants = {}
     for (const [index, userId] of relationship.memberIds.entries()) {
@@ -137,8 +158,9 @@ async function poll(ctx) {
     recentActions('knock'),
     canInteract ? recentConfirmations([scope.thread], actionCutoff) : [],
   ])
+  const replied = await footballReplies(rows.slice(0, PAGE_SIZE), () => scope)
   ctx.body = Response.success({
-    messages: rows.slice(0, PAGE_SIZE).map((row) => toView(row, scope)),
+    messages: rows.slice(0, PAGE_SIZE).map((row) => toView(row, scope, replied)),
     ...(reminders ? { recentReminders: reminders.reverse().map((row) => toView(row, scope)) } : {}),
     ...(hearts ? { recentHearts: hearts.reverse().map((row) => toView(row, scope)) } : {}),
     ...(canInteract ? {
@@ -201,7 +223,8 @@ async function pollAll(ctx, next) {
     ctx.query.gameNotices === '1' ? pendingGames(user._id, pairs) : undefined,
   ])
   const unread = new Map(unreadThreads.map((row) => [row._id, row.count]))
-  const view = (row) => toView(row, scopes.get(row.thread))
+  const replied = await footballReplies([...rows.slice(0, PAGE_SIZE), ...syncDirect], (row) => scopes.get(row.thread))
+  const view = (row) => toView(row, scopes.get(row.thread), replied)
   const changedReceipts = new Map(confirmations.map((row) => [String(row._id), row]))
   for (const row of syncDirect) if (receiptIds.has(String(row._id)) && row.confirmedAt) changedReceipts.set(String(row._id), row)
   ctx.body = Response.success({
@@ -219,7 +242,7 @@ async function pollAll(ctx, next) {
         messages: [...syncDirect.filter((row) => newDirectIds.has(String(row._id))).map((row) => {
           const message = view(row)
           // 作者自己的另一条通道先到时，可对上本地发送中卡片。对方不需要发送标识。
-          return message.sender === 'pet' ? { ...message, clientId: row.clientId } : message
+          return message.sender === 'pet' ? { ...message, clientId: row.footballRequestId || row.clientId } : message
         }), ...syncGroups] },
     } : {}),
     conversations: [
@@ -263,11 +286,16 @@ async function acknowledge(ctx) {
 }
 
 async function send(ctx) {
-  const { clientId, kind, text, preset, reminderId, reminderRole, mentionIds, mentionAll } = ctx.request.body || {}
+  const { clientId, kind, text, preset, reminderId, reminderRole, mentionIds, mentionAll, footballReplyTo } = ctx.request.body || {}
   if (typeof clientId !== 'string' || !UUID.test(clientId)) throw new HttpError('发送标识无效', 400)
   const roleReminder = kind === 'reminder' && reminderRole !== undefined && quickReminders.isRoleReminder(reminderId)
   if (reminderRole !== undefined && !roleReminder) throw new HttpError('角色提醒无效', 400)
+  if (footballReplyTo !== undefined && (kind !== 'football' || typeof footballReplyTo !== 'string' || !OBJECT_ID.test(footballReplyTo))) {
+    throw new HttpError('回踢标识无效', 400)
+  }
+  const replyId = footballReplyTo?.toLowerCase()
   if (ctx.state.group) {
+    if (kind === 'football') throw new HttpError('踢足球仅支持好友私聊', 400)
     if (roleReminder) throw new HttpError('角色提醒仅支持好友私聊', 400)
     if (kind === 'knock') throw new HttpError('敲敲仅支持好友私聊', 400)
     ctx.body = Response.success(await groups.send(ctx.state.petUser, ctx.state.group, { clientId, kind, text, preset, reminderId, mentionIds, mentionAll }))
@@ -276,7 +304,8 @@ async function send(ctx) {
   const { thread, sender, user, relationship, surface } = ctx.state.chat
   if (mentionIds !== undefined || mentionAll !== undefined) throw new HttpError('@ 成员仅支持群聊', 400)
   if (!friends.canSend(relationship)) throw new HttpError('当前好友关系不可发送消息', 403)
-  const identity = { thread, sender, clientId }
+  // 同一收件人的多端回踢共用一条记录；使用既有唯一索引，无需数据库迁移。
+  const identity = { thread, sender, clientId: replyId ? "football-reply:" + replyId : clientId }
   const content = typeof text === 'string' ? text.trim() : ''
   const personalReminder = kind === 'reminder' && reminderId === undefined && preset === undefined
   if (roleReminder) {
@@ -290,9 +319,9 @@ async function send(ctx) {
     }
   } else if (kind === 'text') {
     if (!content || content.length > 500) throw new HttpError('消息需要填写 1 到 500 个字符', 400)
-  } else if (kind === 'knock') {
+  } else if (kind === 'football' || kind === 'knock') {
     if (surface !== 'pet' || ctx.request.body?.conversationId !== thread ||
-        text !== undefined || preset !== undefined || reminderId !== undefined) throw new HttpError('敲敲仅支持好友私聊', 400)
+        text !== undefined || preset !== undefined || reminderId !== undefined) throw new HttpError(kind === 'football' ? '踢足球仅支持好友私聊' : '敲敲仅支持好友私聊', 400)
   } else if (kind === 'reminder' && reminderId !== undefined) {
     if (preset !== undefined || typeof reminderId !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(reminderId)) throw new HttpError('提醒标识无效', 400)
   } else if (kind !== 'heart' && !(kind === 'reminder' && typeof preset === 'string' && Object.hasOwn(PRESETS, preset))) {
@@ -301,7 +330,8 @@ async function send(ctx) {
   const existing = await Messages.findOne(identity).lean()
   const reminderRef = kind === 'reminder' ? reminderId : undefined
   if (existing) {
-    if (existing.kind !== kind || ((kind === 'text' || personalReminder || roleReminder) && existing.text !== content) ||
+    if (replyId && existing.footballRequestId !== clientId) throw new HttpError('这次传球已经回踢', 409)
+    if (existing.kind !== kind || (kind === 'football' && String(existing.footballReplyTo || '') !== (replyId || '')) || ((kind === 'text' || personalReminder || roleReminder) && existing.text !== content) ||
       (roleReminder && existing.reminderAction?.roleKey !== reminderRole) ||
       (kind === 'reminder' && (existing.reminderId !== reminderRef || existing.preset !== preset))) {
       throw new HttpError('发送标识已经用于另一条消息', 409)
@@ -320,11 +350,15 @@ async function send(ctx) {
   if (reminderRef && !reminder) throw new HttpError('提醒未发布或不可用', 404)
   // 回查发送权限，避免在读取配置或校验收件人时已移除/拉黑仍可提交。
   if (!friends.canSend(await friends.getConversation(user._id, thread) || {})) throw new HttpError('当前好友关系不可发送消息', 403)
-  await rateLimit.reserve({ senderId: String(user._id), recipientId: String(recipientId), conversationId: thread, clientId, kind })
+  if (replyId && !await Messages.exists({ ...incomingFor(ctx.state.chat), kind: 'football', _id: replyId })) {
+    throw new HttpError('没有找到能回踢的传球', 404)
+  }
+  await rateLimit.reserve({ senderId: String(user._id), recipientId: String(recipientId), conversationId: thread, clientId: identity.clientId, kind })
   const senderName = user.nickname || user.username || '桌宠'
   const entry = {
     ...identity, senderName, kind, createdAt: new Date(),
     ...(kind === 'text' ? { text: content } : {}),
+    ...(kind === 'football' ? { text: replyId ? '把球踢回来了' : '传球给你', ...(replyId ? { footballReplyTo: replyId, footballRequestId: clientId } : {}) } : {}),
     ...(reminder ? { reminderId: reminderRef, text: reminder.text, ...(reminder.action ? { reminderAction: reminder.action } : {}) }
       : personalReminder ? { text: content } : kind === 'reminder' ? { preset, text: PRESETS[preset] } : {}),
   }
@@ -336,7 +370,9 @@ async function send(ctx) {
     message = await Messages.findOne(identity).lean()
     if (!message) throw error
   }
+  if (replyId && message.footballRequestId !== clientId) throw new HttpError('这次传球已经回踢', 409)
   if (message.kind !== entry.kind || message.preset !== entry.preset || message.reminderId !== entry.reminderId ||
+      (kind === 'football' && String(message.footballReplyTo || '') !== (replyId || '')) ||
       ((kind === 'text' || personalReminder || roleReminder) && message.text !== entry.text) ||
       (roleReminder && message.reminderAction?.roleKey !== reminderRole)) {
     throw new HttpError('发送标识已经用于另一条消息', 409)
@@ -391,7 +427,7 @@ router.get(friendPrefix, petUser, async (ctx) => {
     ctx.query.groups === '1' ? groups.list(userId, directory) : null,
     ctx.query.groups === '1' ? groups.listInvitations(userId, directory) : null,
   ])
-  ctx.body = Response.success({ ...list, interactions: true, friendProfiles: true, personalReminderVersion: 1, roleReminderVersion: 2, gamesVersion: 1,
+  ctx.body = Response.success({ ...list, interactions: true, friendProfiles: true, personalReminderVersion: 1, roleReminderVersion: 2, gamesVersion: 1, footballVersion: 1,
     ...(push.isEnabled() ? { pushVersion: 1 } : {}),
     ...(groupList ? { groups: groupList, groupInvitations, mentionsVersion: 1, mentionAllVersion: 1 } : {}) })
 })

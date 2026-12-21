@@ -1,0 +1,13 @@
+# Optional Pets override. Never applied by default.
+# The source is the reserved directory inside the SAME host uploads root used
+# by Homepage, not a new named volume, unrelated directory, or public route.
+services:
+  backend:
+    environment:
+      PETS_GAME_PLUGIN_ARCHIVE_DIR: /data/.pet-game-plugins
+    volumes:
+      - type: bind
+        source: "${PETS_HOMEPAGE_UPLOAD_ROOT:?set Homepage existing uploads root}/.pet-game-plugins"
+        target: /data/.pet-game-plugins
+        bind:
+          create_host_path: false

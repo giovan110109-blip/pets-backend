@@ -8,7 +8,7 @@ const {rule}=require('./rules')
 const { HttpError } = require('../../utils/response')
 const LIMIT = 20 * 1024 ** 2
 const MAX_TOTAL = 60 * 1024 ** 2
-const MAX_ENTRY = 8 * 1024 ** 2 // binary files are stored separately, below MongoDB's 16 MiB document limit
+const MAX_ENTRY = 8 * 1024 ** 2
 const CONTENT = Object.freeze({ '.html':'text/html', '.js':'text/javascript', '.css':'text/css', '.json':'application/json',
   '.webp':'image/webp', '.png':'image/png', '.jpg':'image/jpeg', '.jpeg':'image/jpeg', '.ogg':'audio/ogg', '.mp3':'audio/mpeg', '.wav':'audio/wav' })
 const bad = (message) => { throw new HttpError(message, 400) }
@@ -65,4 +65,30 @@ async function parsePackage(bytes) {
     return {manifest:m,files,digest:createHash('sha256').update(bytes).digest('hex')}
   } catch(e){ if(e instanceof HttpError)throw e; bad('ZIP 或 manifest.json 无法解析') } finally{z?.close()}
 }
-module.exports={LIMIT,CONTENT,safePath,idOK,versionOK,parsePackage,readBytes,manifest}
+
+// Published archives have already passed the complete import validation and are
+// verified by digest before this call; bound and check the one requested entry again.
+async function readEntry(bytes,name,size){
+  if(!safePath(name)||!Object.hasOwn(CONTENT,posix.extname(name))||
+     !Number.isSafeInteger(size)||size<0||size>MAX_ENTRY)throw Error('Invalid game asset metadata')
+  const z=await promisify(zip.fromBuffer)(bytes,{lazyEntries:true,strictFileNames:true,validateEntrySizes:true})
+  try{
+    if(z.entryCount>500)throw Error('Invalid game archive entry count')
+    return await new Promise((resolve,reject)=>{
+      z.once('error',reject);z.once('end',()=>resolve(null))
+      z.on('entry',ent=>{
+        if(ent.fileName!==name){z.readEntry();return}
+        ;(async()=>{
+          if(ent.uncompressedSize!==size||ent.isEncrypted()||![0,8].includes(ent.compressionMethod))
+            throw Error('Invalid game asset entry')
+          const stream=await promisify(z.openReadStream.bind(z))(ent)
+          const data=await readBytes(stream,size)
+          if(data.length!==size||crc32(data)!==ent.crc32)throw Error('Invalid game asset integrity')
+          resolve(data)
+        })().catch(reject)
+      });z.readEntry()
+    })
+  } finally {z.close()}
+}
+
+module.exports={LIMIT,CONTENT,safePath,idOK,versionOK,parsePackage,readEntry,readBytes,manifest}

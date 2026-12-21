@@ -6,8 +6,8 @@ const {HttpError,Response}=require('../../utils/response')
 const {makeStore}=require('../../services/gamePlugins/store')
 const {readBytes,LIMIT}=require('../../services/gamePlugins/package')
 const PLAYER='/api/pets/game-plugins', ADMIN='/api/admin/pet-game-plugins'
-function createRouter({store,user=getSessionUser,admin=getGamePluginAdmin,assetSite}={}){
-  store??=defaultStore(assetSite)
+function createRouter({store,user=getSessionUser,admin=getGamePluginAdmin,assetSite,archiveDir}={}){
+  store??=defaultStore(assetSite,archiveDir)
   const router=new Router()
   const permission=requireAdminPermission(GAME_PLUGIN_MANAGE)
   const wrap=fn=>async ctx=>{await store.init();ctx.body=Response.success(await fn(ctx,String(ctx.state.user._id),ctx.request.body||{}))}
@@ -41,9 +41,9 @@ function createRouter({store,user=getSessionUser,admin=getGamePluginAdmin,assetS
   router.post(ADMIN+'/:id/unpublish',a,permission,wrap(async(ctx,u)=>store.unpublish(ctx.params.id,u)))
   return router
 }
-function defaultStore(assetSite){
+function defaultStore(assetSite,archiveDir){
   const {connection}=require('mongoose'),friends=require('../../services/petFriendService'),push=require('../../services/petChatPushService')
-  return makeStore({assetSite,db:()=>connection.db,friend:async(actor,peer)=>{
+  return makeStore({assetSite,archiveDir,db:()=>connection.db,friend:async(actor,peer)=>{
     try{return (await friends.profile(actor,peer)).friendStatus==='friend'}catch(e){if(e.status===404||e.status===403)return false;throw e}
   },notify:(players,actor)=>push.publish(players,'dirty',actor)})
 }

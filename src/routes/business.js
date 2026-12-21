@@ -11,7 +11,7 @@ const businessRoutes = [
   './modules/petGomoku', './modules/petDrawGame',
 ]
 
-function mountBusiness(app, { releases = false, gamePlugins = false, gamePluginAssetOrigin } = {}) {
+function mountBusiness(app, { releases = false, gamePlugins = false, gamePluginAssetOrigin, gamePluginArchiveDir } = {}) {
   app.use(runInAuthorityScope)
   const releaseRoute = /^\/(?:api\/admin\/pet-releases|updates\/pets\/(?:windows\/x64|macos\/arm64))(?:\/|$)/i
   const releaseAdmin = /^\/api\/admin\/pet-releases(?:\/|$)/i
@@ -37,7 +37,7 @@ function mountBusiness(app, { releases = false, gamePlugins = false, gamePluginA
     app.use(router.routes()).use(router.allowedMethods())
   }
   if (gamePlugins) {
-    const pluginRouter=require('./modules/petGamePlugins').createRouter({assetSite:gamePluginAssetOrigin})
+    const pluginRouter=require('./modules/petGamePlugins').createRouter({assetSite:gamePluginAssetOrigin,archiveDir:gamePluginArchiveDir})
     app.use(pluginRouter.routes()).use(pluginRouter.allowedMethods())
   }
   // A general upload or account-avatar upload is deliberately not served here.

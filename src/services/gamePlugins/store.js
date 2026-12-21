@@ -1,7 +1,8 @@
 'use strict'
-const {randomUUID,randomBytes}=require('node:crypto')
+const {randomBytes}=require('node:crypto')
 const {HttpError}=require('../../utils/response')
-const {parsePackage,idOK,versionOK}=require('./package')
+const {parsePackage,idOK,versionOK,safePath}=require('./package')
+const {makeArchiveStore}=require('./archive')
 const R=require('./rooms')
 const {rule}=require('./rules')
 const die=(m,s)=>{throw new HttpError(m,s)}
@@ -13,8 +14,10 @@ function assetOrigin(value){
   if(u.protocol!=='https:'||u.origin!==value||u.port||!/(?:^|\.)[a-z][a-z0-9-]*\.[a-z]{2,}$/.test(h)||h==='giovan.cn'||h.endsWith('.giovan.cn')||h.endsWith('.invalid')||h.endsWith('.localhost'))throw Error('Dedicated HTTPS site required for game assets')
   return u.origin
 }
-function makeStore({db,friend,notify=async()=>{},now=Date.now,assetSite=process.env.GIOVAN_GAME_PLUGIN_ASSET_ORIGIN}){
+function makeStore({db,friend,notify=async()=>{},now=Date.now,assetSite=process.env.GIOVAN_GAME_PLUGIN_ASSET_ORIGIN,
+  archiveDir=process.env.PETS_GAME_PLUGIN_ARCHIVE_DIR}){
   const origin=assetOrigin(assetSite)
+  const archive=makeArchiveStore(archiveDir)
   const publicPath=(m)=>origin+'/game-plugins/v1/'+m.id+'/'+m.version+'/'
   const c=n=>db().collection('pet_plugin_v1_'+n)
   let indexed
@@ -36,13 +39,14 @@ function makeStore({db,friend,notify=async()=>{},now=Date.now,assetSite=process.
   async function importZip(bytes,actor){
     const {files,digest,manifest:m}=await parsePackage(bytes),id=m.id+'@'+m.version
     if(await version(m.id,m.version))die('该游戏版本已经存在',409)
-    const group=randomUUID()
+    try{await archive.put(digest,bytes)}catch{die('游戏包共享上传目录暂不可用',503)}
+    const row={_id:id,id:m.id,manifest:m,digest,archiveBytes:bytes.length,
+      archiveEntries:[...files].map(([path,data])=>({path,bytes:data.length})),createdAt:now(),createdBy:actor}
     try{
-      for(const [name,data] of files)await c('assets').insertOne({_id:group+'/'+name,data})
-      const row={_id:id,id:m.id,manifest:m,group,digest,createdAt:now(),createdBy:actor}
       await c('versions').insertOne(row);return adminView(row)
     }catch(e){
-      await c('assets').deleteMany({_id:{$gte:group+'/',$lt:group+'0'}})
+      // A verified archive is content-addressed. Never remove it on a metadata
+      // race: another successful import may already point to the same digest.
       if(e.code===11000)die('该游戏版本已经存在',409);throw e
     }
   }
@@ -59,8 +63,17 @@ function makeStore({db,friend,notify=async()=>{},now=Date.now,assetSite=process.
     const active=new Map(pointers.map(p=>[p._id,p.version]))
     return rows.map(row=>adminView(row,active.get(row.id)))
   }
+  async function ensureArchived(row){
+    if(!Array.isArray(row.archiveEntries))die('该旧测试版本没有原 ZIP，请以新版本导入',409)
+    const entry=row.archiveEntries.find(asset=>asset.path===row.manifest.entry)
+    let available
+    try{available=entry&&await archive.read(row.digest,row.archiveBytes,entry.path,entry.bytes)}
+    catch{die('游戏包共享上传目录或压缩包暂不可用',503)}
+    if(!available?.length)die('游戏包中没有可用入口',503)
+  }
   async function preview(id,v,actor){
     const row=await version(id,v);if(!row)die('找不到版本',404)
+    await ensureArchived(row)
     const token=randomBytes(24).toString('hex'),time=now(),until=new Date(time+600000)
     const url=origin+'/game-plugins/preview/'+token+'/'
     const game=metadata(row,url), r=R.newRoom(keyPreview(token),game,[actor,'preview:'+actor],time,true)
@@ -96,6 +109,7 @@ function makeStore({db,friend,notify=async()=>{},now=Date.now,assetSite=process.
     const row=await version(id,v)
     if(!row)die('找不到版本',404)
     if(!row.previewedAt)die('请先完成一次预览对局',409)
+    await ensureArchived(row)
     const t=now()
     // Mark assets readable before switching the live pointer; active rooms can still read old versions.
     await c('versions').updateOne({_id:row._id},{$set:{publishedAt:t,publishedBy:actor}})
@@ -201,8 +215,9 @@ function makeStore({db,friend,notify=async()=>{},now=Date.now,assetSite=process.
       if(p)row=await c('versions').findOne({_id:p.versionKey})
     }else{row=await version(id,v);if(!row?.publishedAt)return null}
     if(!row)return null
-    const a=await c('assets').findOne({_id:row.group+'/'+path})
-    return a?Buffer.isBuffer(a.data)?a.data:Buffer.from(a.data.value()):null
+    if(!safePath(path)||!Array.isArray(row.archiveEntries))return null
+    const entry=row.archiveEntries.find(asset=>asset.path===path)
+    return entry?archive.read(row.digest,row.archiveBytes,path,entry.bytes):null
   }
   return {init,catalog,versions,importZip,preview,previewGet,previewAction,publish,unpublish,invite,list,asset,
     room:async(id,actor)=>R.view(await load(id,actor,false),actor,now()),

@@ -38,6 +38,7 @@ if(require.main===module){
   ;(async()=>{
     const env=process.env,uri=env.PETS_GAME_PLUGIN_ASSET_MONGO_URI,port=Number(env.PETS_GAME_PLUGIN_ASSET_PORT||8799)
     if(env.PETS_GAME_PLUGINS_ENABLED!=='1'||!uri||!Number.isInteger(port)||port<1||port>65535)throw Error('Unconfigured standalone asset listener')
+    await require('./archive').makeArchiveStore(env.PETS_GAME_PLUGIN_ARCHIVE_DIR).check()
     const mongoose=require('mongoose')
     await mongoose.connect(uri,{autoIndex:false,autoCreate:false,bufferCommands:false,maxPoolSize:3,serverSelectionTimeoutMS:3000})
     const store=makeStore({db:()=>mongoose.connection.db})

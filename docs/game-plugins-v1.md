@@ -8,17 +8,24 @@
 - ZIP：根目录 manifest.json，入口 HTML，静态 JS/CSS、图片/音频；不超过压缩 20 MiB、解开 60 MiB、单个文件 8 MiB、500 项。禁止目录越界、链接、大小写重名、不支持的文件类型或服务端规则。新规则由维护者在后端审核注册，与用户上传的静态包完全分离。
 
 ## 接口
-沿用原来的两套身份（玩家桌宠会话，后台原管理员），没有额外登录。/api/pets/game-plugins 下提供 catalog?hostApi=1、invites、invites/:id/accept、rooms（可按 peerId 和 cursor）、rooms/:id、rooms/:id/actions、history。不是成员不能获取快照；仅当前好友可接收/读取。请生成 UUID 作为 requestId/actionId。重复提交返回最新允许快照，不再执行动作；409 需先同步，不自动重放过期操作。
+玩家和后台都沿用桌宠会话；后台另查当前账号与权限，没有额外登录。/api/pets/game-plugins 下提供 catalog?hostApi=1、invites、invites/:id/accept、rooms（可按 peerId 和 cursor）、rooms/:id、rooms/:id/actions、history。不是成员不能获取快照；仅当前好友可接收/读取。请生成 UUID 作为 requestId/actionId。重复提交返回最新允许快照，不再执行动作；409 需先同步，不自动重放过期操作。
 管理 /api/admin/pet-game-plugins（现有桌宠会话且有小游戏管理权限）：GET versions；POST imports（application/zip，原始字节）；POST :id/:version/preview；GET :id/:version/preview/:token；POST :id/:version/preview/:token/actions；POST :id/:version/publish（可切回已验收的旧版）；POST :id/unpublish。草稿必须先在独立预览房通过玩法验收（四连棋胜/和，养成两个座位都护理过）。预览有效 10 分钟、不触发玩家通知；锁定已发布版本资源，新房用当前版本，旧世界/旧局不改版本。普通下架不破坏旧局。菜单无新游戏时仍支持既有内置游戏。
 
 桌宠官网后台沿用 `POST /api/pets/auth/login`、`GET /api/pets/auth/session` 与 `POST /api/pets/auth/logout`，管理接口接受同一个 `Authorization: Bearer pets_…`：原账号服务每次实时核验桌宠产品资格，Pets 再按会话返回的用户 ID 查找权威账号。只允许当前用户名为 `xiajq` 的已启用账号，并须具备 `admin-plus` 或现有角色和菜单同授的 `admin.pet-game-plugins.manage`。仅限制小游戏后台，不改变一般桌宠账号的登录与使用。官网只代理这些现有登录/会话路径和新的插件管理路径；不需要 CORS、不转发给旧管理接口、不新增登录，也不信任浏览器传来的权限。官网预览时独立资源服务的 `PETS_GAME_PLUGIN_ADMIN_ORIGIN` 指向 `https://pets.giovan.cn`。
 
+## 使用原 Homepage 上传位置
+管理上传仍走原有 Pets 游戏管理 API，不走 Homepage 的通用公开上传接口。Pets 完整校验后，仅将原始 ZIP 以内容哈希发布到 **Homepage 已有 uploads 根下的保留目录** `.pet-game-plugins/`；不创建另一个上传服务、卷或面向用户的目录，不解压散落 HTML/JS，不写原相册或文件。MongoDB 保留版本、验证过的条目名/大小、目录和对局等元数据，不再保存解压后的文件字节。
+
+上线前，从**正在运行**的 Homepage 容器确认 `/app/uploads` 对应的宿主目录（不可仅用仓库默认值猜测）。在该目录下由维护者准备保留目录、设置写入与读取身份及组权限，然后用 `compose.game-plugins.example.yml` 仅为 Pets 业务容器挂载同一个保留目录。将 `PETS_HOMEPAGE_UPLOAD_ROOT` 设为确认的 Homepage uploads 根，通过覆盖文件设置容器的 `PETS_GAME_PLUGIN_ARCHIVE_DIR`。该可选挂载不会随常规部署自动启用；已有 Pets 素材目录保持不变。使用专用读者启动静态服务时，把 `PETS_GAME_PLUGIN_ARCHIVE_DIR` 指向同一目录并以只读方式挂载；不要把它配置成站点公开根、另一块卷或以 HTTP 代理公开 ZIP。目录或权限不对时不得启用。
+
+Homepage 的 `/uploads` 代理沿用 koa-static 的隐藏路径拒绝，保留目录无需改 Homepage；部署前须确认没有额外直出的 proxy/alias 并逐条验证普通旧文件仍 200、保留 ZIP GET/HEAD 均 404，不能仅依靠哈希文件名保密。静态资源读取器只按有效预览或曾发布的版本查元数据，验证原 ZIP 大小及内容哈希，只解压指定的登记条目。当前生产插件未启用，没有生产包需要迁移。仅有解压字节而无原包的旧隔离测试草稿不自动迁移；可用原包更换版本号再导入。不得在管理界面或失败重试自动删除原包，因为历史已发布版本仍可能引用。
+
 ## 上线前置（此处是说明，不是自动发布）
 1. 业务后端和既有入口新代码默认 PETS_GAME_PLUGINS_ENABLED=0，不注册扩展接口；启用必须显式设置 1。宿主/管理台也要单独打开对应入口。canary 配置只透传此开关和新的资产来源，默认值均不启用。旧接口、旧消息模型/格式、旧数据库表无回填操作。
 2. 准备管理员可控、与主站和登录域**不同可注册域**的 HTTPS 静态资源来源，客户端、后台构建和资源服务/业务后端配置同一个 `GIOVAN_GAME_PLUGIN_ASSET_ORIGIN`。不接受 giovan.cn 子域、带路径、用户信息、查询和非 HTTPS。请勿使用有登录 cookie 的域，不要给静态代理转发 Cookie/Authorization，不返回 Set-Cookie；首选仅映射 /game-plugins/。未配置时不得启用，不要用当前 API 源兜底。
-3. 独立进程 `node src/services/gamePlugins/staticServer.js`，仅监听回环的 `PETS_GAME_PLUGIN_ASSET_PORT`，要求 `PETS_GAME_PLUGIN_ASSET_MONGO_URI` 使用只可读 pet_plugin_v1_assets、versions、previews 的账号；专用 TLS 代理保留专用 Host；后台预览还需配置确切 HTTPS 的 `PETS_GAME_PLUGIN_ADMIN_ORIGIN`。不要在登录站点挂载此资源处理程序。它只接受 GET/HEAD，资源有 nosniff、无外部连接的 CSP、无凭据跨域读取，绝不提供业务 API。双端宿主也必须维持无原生权限的隔离 iframe。预览令牌不进访问日志；外部代理也需关闭/遮蔽预览路径的访问日志。
-4. 业务写入须只增加 pet_plugin_v1_* 资源、版本、目录、房间等集合及索引权限。实际开关前，分别用预发两台真机和两名测试用户验证好友邀请、长期养树、完整对战、升级回滚，另测 0.2.29 两个内置游戏。未满足不要启用，未配置独立域也不要尝试向所有客户端分发。
+3. 独立进程 `node src/services/gamePlugins/staticServer.js`，仅监听回环的 `PETS_GAME_PLUGIN_ASSET_PORT`，要求 `PETS_GAME_PLUGIN_ASSET_MONGO_URI` 的账号只读 `pet_plugin_v1_versions` 与 `pet_plugin_v1_previews`、并只读挂载现有 uploads 保留目录；专用 TLS 代理保留专用 Host；后台预览还需配置确切 HTTPS 的 `PETS_GAME_PLUGIN_ADMIN_ORIGIN`。不要在登录站点挂载此资源处理程序。它只接受 GET/HEAD，资源有 nosniff、无外部连接的 CSP、无凭据跨域读取，绝不提供业务 API。双端宿主也必须维持无原生权限的隔离 iframe。预览令牌不进访问日志；外部代理也需关闭/遮蔽预览路径的访问日志。
+4. 业务写入须只增加 pet_plugin_v1_* 版本、目录、房间等集合及索引权限，文件写入限现有 uploads 保留目录。实际开关前，分别用预发两台真机和两名测试用户验证好友邀请、长期养树、完整对战、升级回滚，另测 0.2.29 两个内置游戏。未满足不要启用，未配置独立域也不要尝试向所有客户端分发。
 5. 紧急停用可同时关闭宿主、API/Gateway 开关并撤掉专用静态入口；本版普通下架不等于安全封禁，**没有单个版本紧急撤销功能**。没有外部资源服务可用性探针：发布审批仍需实际预览加载成功；服务端规则预览通过不能取代浏览器隔离/真机验收。
 
 ## 检查
-`node --test test/game-plugins.test.js` 提供规则和默认开关检查。指定 `PET_PLUGIN_TEST_MONGOD` 为本机 mongod 二进制即可跑 API/数据库回归（新建独立临时数据库，绑定回环，结束销毁），可选 `PET_PLUGIN_TEST_KIT_DIR` 指向桌宠开发包工具目录来打包并验证两份真实静态示例。未提供二进制时报告跳过真库项，不等于通过。
+`node --test test/game-plugins.test.js` 提供规则和默认开关检查。指定 `PET_PLUGIN_TEST_MONGOD` 为本机 mongod 二进制即可跑 API、数据库和共享目录回归（新建独立临时数据库和 uploads 目录，绑定回环，结束销毁）；可选 `PET_PLUGIN_TEST_KIT_DIR` 指向桌宠开发包工具目录来打包并验证两份真实静态示例、`PET_PLUGIN_TEST_HOMEPAGE_SERVER` 指向已安装依赖的 Homepage server 目录以使用其真实静态中间件验证旧公开文件和私有原包。缺少相关参数时报告对应项未测，不等于通过。

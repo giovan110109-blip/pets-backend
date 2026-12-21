@@ -1,7 +1,8 @@
 'use strict'
 const test=require('node:test'),assert=require('node:assert/strict')
 const {randomUUID}=require('node:crypto')
-const {parsePackage,manifest}=require('../src/services/gamePlugins/package')
+const {parsePackage,manifest,safePath}=require('../src/services/gamePlugins/package')
+const {makeArchiveStore}=require('../src/services/gamePlugins/archive')
 const {roomEngine}=require('../src/services/gamePlugins/rooms')
 const {registry}=require('../src/services/gamePlugins/rules')
 const {makeStore}=require('../src/services/gamePlugins/store')
@@ -26,6 +27,9 @@ test('package contract admits only known rule + mode, required files, strict res
     await assert.rejects(parsePackage(pack(meta)),{status:400})
   await assert.rejects(parsePackage(pack(m,{'setup.exe':'ignored'})),{status:400})
   assert.throws(()=>manifest({...m,players:{min:1,max:2}}),{status:400})
+  for(const name of ['.','..','.pet-game-plugins','assets//cover.png','/index.html'])
+    assert.equal(safePath(name),false)
+  assert.throws(()=>makeArchiveStore('/tmp/uploads'),/reserved Homepage uploads directory/)
 })
 test('room projection is per player, hidden information and receipts never appear; no board/turn assumption',()=>{
   const secrets=['one','two']
@@ -54,6 +58,11 @@ const close=server=>new Promise(resolve=>{server.close(resolve);server.closeAllC
 test('real isolated Mongo + HTTP: import, preview, publish/rollback, invite, private state, restart, shared tree', {skip:!process.env.PET_PLUGIN_TEST_MONGOD,timeout:120000},async t=>{
   const {MongoClient}=require('mongoose').mongo
   const temp=await fs.mkdtemp(path.join(os.tmpdir(),'pets-plugin-fixture-'))
+  const homepageRoot=path.join(temp,'uploads'),archiveDir=path.join(homepageRoot,'.pet-game-plugins')
+  await fs.mkdir(archiveDir,{recursive:true})
+  await fs.mkdir(path.join(homepageRoot,'photos'))
+  const existing=path.join(homepageRoot,'photos','existing.png')
+  await fs.writeFile(existing,'existing Home asset')
   const probe=net.createServer();const mp=await listen(probe);await close(probe)
   const proc=spawn(process.env.PET_PLUGIN_TEST_MONGOD,['--dbpath',temp,'--bind_ip','127.0.0.1','--port',String(mp),'--nounixsocket','--logpath',path.join(temp,'mongod.log')],{stdio:'ignore'})
   const uri='mongodb://127.0.0.1:'+mp+'/plugin_test'
@@ -66,7 +75,7 @@ test('real isolated Mongo + HTTP: import, preview, publish/rollback, invite, pri
   const a='a'.repeat(24),b='b'.repeat(24),c='c'.repeat(24),admin='d'.repeat(24)
   let time=Date.now(),notified=0
   const assetSite='https://assets.pet-plugin-demo.example.net'
-  const opts={assetSite,db:()=>db,now:()=>time,friend:async(x,y)=>[a,b].includes(x)&&[a,b].includes(y)&&x!==y,notify:async()=>{notified++}}
+  const opts={assetSite,archiveDir,db:()=>db,now:()=>time,friend:async(x,y)=>[a,b].includes(x)&&[a,b].includes(y)&&x!==y,notify:async()=>{notified++}}
   let store=makeStore(opts)
   const api=async()=>{
     const app=new Koa()
@@ -83,9 +92,15 @@ test('real isolated Mongo + HTTP: import, preview, publish/rollback, invite, pri
   let call=await api()
   const getCatalogue=u=>call(PLAYER+'/catalog?hostApi=1',u)
   const save=async(meta,bytes)=>{
+    bytes??=pack(meta)
     const base=ADMIN+'/'+meta.id+'/'+meta.version
-    await call(ADMIN+'/imports',admin,bytes||pack(meta));await call(base+'/publish',admin,{},409)
+    const imported=(await call(ADMIN+'/imports',admin,bytes)).version
+    const stored=path.join(archiveDir,imported.digest+'.zip')
+    assert.deepEqual(await fs.readFile(stored),bytes,'exact upload in original Homepage volume')
+    assert.equal(await store.asset(meta.id,meta.version,null,meta.entry),null,'draft resources are private')
+    await call(base+'/publish',admin,{},409)
     const {preview}=await call(base+'/preview',admin,{});assert.equal(preview.room.selfSeat,0)
+    assert.deepEqual(await store.asset(meta.id,meta.version,preview.token,meta.entry),(await parsePackage(bytes)).files.get(meta.entry))
     const previewURL=base+'/preview/'+preview.token
     assert.equal((await call(previewURL,admin)).room.id,preview.room.id)
     let r=preview.room
@@ -95,6 +110,7 @@ test('real isolated Mongo + HTTP: import, preview, publish/rollback, invite, pri
       r=(await call(previewURL+'/actions',admin,input)).room
     }
     await call(base+'/publish',admin,{})
+    return {bytes,stored,digest:imported.digest}
   }
   const fixtureDir=process.env.PET_PLUGIN_TEST_KIT_DIR
   const inputs={}
@@ -107,12 +123,31 @@ test('real isolated Mongo + HTTP: import, preview, publish/rollback, invite, pri
   }
   const chess=fixtureDir?{...m,id:'four-in-a-row'}:m
   await call(ADMIN+'/versions',a,undefined,403);await call(PLAYER+'/catalog?hostApi=1','invalid',undefined,401)
-  await save(chess,inputs[chess.id]);await save(care,inputs[care.id]);assert.equal(notified,0)
+  const chessArchive=await save(chess,inputs[chess.id]);await save(care,inputs[care.id]);assert.equal(notified,0)
+  assert.deepEqual((await fs.readdir(homepageRoot)).sort(),['.pet-game-plugins','photos'])
+  assert.equal(await fs.readFile(existing,'utf8'),'existing Home asset')
+  assert.equal(await db.collection('pet_plugin_v1_assets').countDocuments({}),0)
+  const homepageServer=process.env.PET_PLUGIN_TEST_HOMEPAGE_SERVER
+  if(homepageServer){
+    // Mirror the existing Homepage mount with its installed middleware, never the live server.
+    const localRequire=require('node:module').createRequire(path.join(homepageServer,'package.json'))
+    const homepage=new Koa()
+    homepage.use(localRequire('koa-mount')('/uploads',localRequire('koa-static')(homepageRoot,{maxage:0})))
+    const testSite=require('node:http').createServer(homepage.callback()),base='http://127.0.0.1:'+await listen(testSite)
+    servers.push(testSite)
+    assert.equal(await (await fetch(base+'/uploads/photos/existing.png')).text(),'existing Home asset')
+    const privatePath='/uploads/.pet-game-plugins/'+chessArchive.digest+'.zip'
+    assert.equal((await fetch(base+privatePath)).status,404)
+    assert.equal((await fetch(base+privatePath,{method:'HEAD'})).status,404)
+  }
   const games=(await getCatalogue(a)).games;assert.equal(games.length,2)
-  const assets=staticServer({assetSite,asset:store.asset,adminOrigin:'https://admin.giovan.cn'});servers.push(assets);const sp=await listen(assets)
+  const assets=staticServer({assetSite,asset:store.asset,adminOrigin:'https://pets.giovan.cn'});servers.push(assets);const sp=await listen(assets)
   const imgUrl=new URL(games[0].entryUrl)
   const stat=await new Promise((resolve,reject)=>require('node:http').get({host:'127.0.0.1',port:sp,path:imgUrl.pathname,headers:{Host:imgUrl.host}},async res=>{let data='';for await(const part of res)data+=part;resolve({status:res.statusCode,headers:res.headers,data})}).on('error',reject))
   assert.equal(stat.status,200);assert.match(stat.headers['content-security-policy'],/connect-src 'none'/);assert.ok(stat.data.length)
+  assert.match(stat.headers['content-security-policy'],/frame-ancestors .*https:\/\/pets\.giovan\.cn/)
+  assert.equal(await store.asset(chess.id,chess.version,null,'unlisted.html'),null)
+  assert.equal(await store.asset(chess.id,chess.version,null,'..'),null)
   assert.equal((await fetch('http://127.0.0.1:'+sp+imgUrl.pathname)).status,404)
   const req={requestId:randomUUID(),peerId:b,gameId:chess.id}
   await call(PLAYER+'/invites',a,req,409);await getCatalogue(b)
@@ -127,6 +162,13 @@ test('real isolated Mongo + HTTP: import, preview, publish/rollback, invite, pri
   await save({...chess,version:'1.0.1'});assert.equal((await call(PLAYER+'/rooms/'+r.id,a)).room.gameVersion,'1.0.0')
   const latest=(await call(PLAYER+'/invites',a,{...req,requestId:randomUUID()})).room;assert.equal(latest.gameVersion,'1.0.1')
   await call(ADMIN+'/'+chess.id+'/1.0.0/publish',admin,{});assert.equal((await getCatalogue(a)).games.find(g=>g.id===chess.id).version,'1.0.0')
+  const beforeTamper=await store.asset(chess.id,'1.0.0',null,chess.entry)
+  const changed=Buffer.from(chessArchive.bytes);changed[0]^=1
+  await fs.writeFile(chessArchive.stored,changed)
+  await assert.rejects(store.asset(chess.id,'1.0.0',null,chess.entry),/does not match its digest/)
+  await call(ADMIN+'/'+chess.id+'/1.0.0/publish',admin,{},503)
+  await fs.writeFile(chessArchive.stored,chessArchive.bytes)
+  assert.deepEqual(await store.asset(chess.id,'1.0.0',null,chess.entry),beforeTamper)
   await call(ADMIN+'/'+chess.id+'/unpublish',admin,{});assert.ok(!(await getCatalogue(a)).games.find(g=>g.id===chess.id))
   for(const [i,col]of [1,0,1,0,1,0].entries())active=(await call(moves,i%2?a:b,action(active.revision,col))).room
   assert.deepEqual(active.result,{winnerSeat:0,reason:'line'});assert.ok((await call(PLAYER+'/history',a)).rooms.some(x=>x.id===active.id))
@@ -188,7 +230,7 @@ test('real isolated Mongo + HTTP: import, preview, publish/rollback, invite, pri
       return {status:r.status,headers:r.headers,body}
     }
     const local=async enabled=>{
-      const app=createApp({business:true,gamePlugins:enabled,gamePluginAssetOrigin:assetSite,checkReady:async()=>{},reader:{}})
+      const app=createApp({business:true,gamePlugins:enabled,gamePluginAssetOrigin:assetSite,gamePluginArchiveDir:archiveDir,checkReady:async()=>{},reader:{}})
       const server=http.createServer(app.callback());const p=await listen(server);t.after(()=>close(server))
       return 'http://127.0.0.1:'+p
     }
@@ -227,7 +269,7 @@ test('real isolated Mongo + HTTP: import, preview, publish/rollback, invite, pri
 test('default-off: both plugin API prefixes absent, existing health/Gomoku/Draw routes unchanged',async t=>{
   const {createApp}=require('../src/app'),http=require('node:http')
   for(const mode of [false,true]){
-    const app=createApp({business:true,...(mode?{gamePlugins:true,gamePluginAssetOrigin:'https://assets.pet-plugin-demo.example.net'}:{}),checkReady:async()=>{},reader:{}})
+    const app=createApp({business:true,...(mode?{gamePlugins:true,gamePluginAssetOrigin:'https://assets.pet-plugin-demo.example.net',gamePluginArchiveDir:'/fixture/.pet-game-plugins'}:{}),checkReady:async()=>{},reader:{}})
     const server=http.createServer(app.callback()),base='http://127.0.0.1:'+await listen(server);t.after(()=>close(server))
     for(const path of [PLAYER+'/catalog?hostApi=1',ADMIN+'/versions'])assert.equal((await fetch(base+path)).status,mode?401:404)
     assert.equal((await fetch(base+'/healthz')).status,200)

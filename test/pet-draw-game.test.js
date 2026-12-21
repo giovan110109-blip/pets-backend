@@ -88,12 +88,16 @@ test('three distinct attempts finish private rounds and preserve private histori
   assert.equal(view.myCanGuess,false)
   assert.deepEqual(view.guesses.map(g=>g.answer),['浴缸','沙发','桌子'])
   assert.equal((await guess(direct(guest),'猫砂盆')).guesses.length,3)
+  assert.deepEqual(row.pendingResults.map(e=>e.card.guess),[
+    {gameGuess:'浴缸'},{gameGuess:'沙发'},{gameGuess:'桌子',gameTerm:'猫砂盆'}
+  ])
   assert.equal(results.length,3)
   assert.equal(row.pendingResults.length,3); assert.equal(row.pendingResults.at(-1).card.outcome,'peer')
   assert.equal(new Set(row.pendingResults.map(e=>e.key)).size,3)
   assert.match(results.at(-1),/三次机会已用完.*猫砂盆/)
   row=fresh()
   await guess(direct(guest),'猫厕所')
+  assert.deepEqual(row.pendingResults[0].card.guess,{gameGuess:'猫厕所',gameTerm:'猫砂盆'})
   assert.equal(results.at(-1),'猜对了！答案是「猫砂盆」。')
   row=fresh()
   await guess(direct(guest),'浴缸')
@@ -119,6 +123,7 @@ test('three distinct attempts finish private rounds and preserve private histori
   // intent must not run the guess handler, even after the delivery ACK was lost.
   const {deliver,replay}=require('../src/services/petResultOutbox')
   const e=row.pendingResults[0], seen=new Set()
+  assert.equal(e.card.guess,undefined)
   const before=structuredClone({version:row.version,guesses:row.guesses,correctBy:row.correctBy,results:toView(row,group(guest)).standings})
   const collection={
     find:()=>({limit:()=>({toArray:async()=>[{_id:'group',pendingResults:structuredClone(row.pendingResults)}]})}),

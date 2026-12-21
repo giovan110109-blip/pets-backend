@@ -5,15 +5,17 @@ function event(actor, target, kind, gameId, version, card, audience) {
 }
 function gomokuCard(game, actor) {
   if (!['won','draw'].includes(game.status)) return
-  const color = game.blackId === String(actor) ? 'black' : 'white'
+  const color = game.you || (game.blackId === String(actor) ? 'black' : 'white')
   const outcome = game.status === 'draw' ? 'tie' : game.winner === color ? 'sender' : 'peer'
   const reason = game.resignedBy ? '认输结束' : '五子连线'
   const headline = outcome === 'tie' ? (game.endReason==='agreed'?'五子棋 · 双方同意和棋':'五子棋平局') : '五子棋 · '+(game.winner==='black'?'黑棋':'白棋')+'获胜 · '+reason
-  return { text:headline+' · 共 '+game.moves.length+' 手', outcome }
+  const index = ({x,y}) => y * 15 + x
+  const gameBoard = {moves:game.moves.map(index),line:(game.winningLine || []).map(index)}
+  return { text:headline+' · 共 '+game.moves.length+' 手', outcome, gameBoard }
 }
 async function deliver(collection, docId, e, send) {
   try {
-    const row = await send(e.actor,e.target,e.kind,e.gameId,e.version,e.card.text,e.card.outcome,e.card.leader)
+    const row = await send(e.actor,e.target,e.kind,e.gameId,e.version,e.card.text,e.card.outcome,e.card.leader,e.card)
     if (row?.id) await collection.updateOne({_id:docId},{$pull:{pendingResults:{key:e.key}}})
     return row
   } catch { /* Lost acknowledgement is safe: retries get the same message id. */ }

@@ -44,7 +44,8 @@ const toView = (message, scope, replied) => ({
   kind: ['knock', 'football'].includes(message.kind) ? 'text' : message.kind,
   text: message.kind === 'knock' ? '敲敲你' : message.text,
   ...(message.kind === 'knock' && scope.surface === 'pet' ? { interaction: 'knock' } : {}),
-  ...(scope.surface === 'pet' && message.kind === 'reminder' && message.gameNotice === true ? { gameNotice: true, gameId: message.gameId, gameKind: message.gameKind, gameResult: message.gameResult, gameOutcome: message.gameOutcome } : {}),
+  ...(scope.surface === 'pet' && message.kind === 'reminder' && message.gameNotice === true ? { gameNotice: true, gameId: message.gameId, gameKind: message.gameKind, gameResult: message.gameResult, gameOutcome: message.gameOutcome,
+    gameGuess: message.gameGuess, gameTerm: message.gameTerm, gameBoard: message.gameBoard } : {}),
   ...(message.kind === 'football' && scope.surface === 'pet' ? {
     interaction: 'football', ...(message.sender !== scope.sender && replied ? { footballReplied: replied.has(String(message._id)) } : {}),
     ...(message.footballReplyTo ? { footballReplyTo: String(message.footballReplyTo) } : {}),

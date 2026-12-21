@@ -78,15 +78,12 @@ function createRouter({ getUser = getSessionUser, friendProfile = friends.profil
   })
   async function finish({user,peer}, game) {
     if (game.status !== 'won' && game.status !== 'draw') return
-    const outcome = game.status === 'draw' ? 'tie' : game.winner === game.you ? 'sender' : 'peer'
-    const winner = game.winner === 'black' ? '黑棋' : '白棋'
-    const reason = game.endReason === 'resigned' ? '认输结束' : '五子连线'
-    const result = outcome === 'tie' ? '五子棋平局' : `五子棋 · ${winner}获胜 · ${reason}`
+    const card = outbox.gomokuCard(game,user._id)
     if (gameStore === store) {
-      const e = outbox.event(user,{peerId:peer},'gomokuResult',game.id,game.version,{text:result+' · 共 '+game.moves.length+' 手',outcome},[user._id,peer])
+      const e = outbox.event(user,{peerId:peer},'gomokuResult',game.id,game.version,card,[user._id,peer])
       return outbox.deliver(collection(),pairKey(user._id,peer),e,notify)
     }
-    return notify?.(user,{peerId:peer},'gomokuResult',game.id,game.version,`${result} · 共 ${game.moves.length} 手`,outcome)
+    return notify?.(user,{peerId:peer},'gomokuResult',game.id,game.version,card.text,card.outcome,undefined,card)
   }
   router.post('/move', scope, async ctx => {
     const { userId, peer, input } = ctx.state.gomoku

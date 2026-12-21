@@ -306,9 +306,10 @@ function resultCard(view, group, reveal) {
     return {outcome:'group',leader:names[0],text:`答案是「${view.term}」，${view.correctCount}/${view.eligibleCount} 人猜对了。` + (points ? '\n' + points : '')}
   }
   if (reveal) return {outcome:'closed',text:`提前揭晓，答案是「${view.term}」。`}
-  if (view.myResult === 'correct') return {outcome:'sender',text:`猜对了！答案是「${view.term}」。`}
-  return ended ? {outcome:'peer',text:`猜错了，三次机会已用完。答案是「${view.term}」。`}
-    : {outcome:'miss',text:`猜错了，还可以猜 ${view.myAttemptsLeft} 次。`}
+  const guess = {gameGuess:view.myGuesses.at(-1).answer,...(ended ? {gameTerm:view.term} : {})}
+  if (view.myResult === 'correct') return {guess,outcome:'sender',text:`猜对了！答案是「${view.term}」。`}
+  return ended ? {guess,outcome:'peer',text:`猜错了，三次机会已用完。答案是「${view.term}」。`}
+    : {guess,outcome:'miss',text:`猜错了，还可以猜 ${view.myAttemptsLeft} 次。`}
 }
 
 function progressText(row) {

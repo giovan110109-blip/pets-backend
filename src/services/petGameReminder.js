@@ -14,7 +14,7 @@ function idFor(kind, gameId, version) {
   const hash = createHash('sha256').update(JSON.stringify(['desk-pet-game-reminder',kind,gameId,version])).digest('hex')
   return hash.slice(0,8)+'-'+hash.slice(8,12)+'-4'+hash.slice(13,16)+'-8'+hash.slice(17,20)+'-'+hash.slice(20,32)
 }
-async function sendGameReminder(actor, target, kind, gameId, version, result, gameOutcome, gameLeader) {
+async function sendGameReminder(actor, target, kind, gameId, version, result, gameOutcome, gameLeader, {guess,gameBoard} = {}) {
   const gameResult = kind === 'drawResult' || kind === 'gomokuResult'
   const text = gameResult ? result : COPY[kind]
   if (!text || !actor?._id || typeof gameId !== 'string' || !Number.isSafeInteger(version)) return
@@ -31,7 +31,7 @@ async function sendGameReminder(actor, target, kind, gameId, version, result, ga
     const identity = {thread:pair.conversationId,sender:String(pair.memberIds[0])===String(actor._id)?'admin':'pet',clientId}
     let row
     try {
-      row = await Messages.findOneAndUpdate(identity,{$setOnInsert:{...identity,kind:'reminder',gameNotice:true,gameId,gameKind,gameResult,gameOutcome,text,
+      row = await Messages.findOneAndUpdate(identity,{$setOnInsert:{...identity,kind:'reminder',gameNotice:true,gameId,gameKind,gameResult,gameOutcome,text,...guess,gameBoard,
         senderName:actor.nickname||actor.username||'桌宠好友',createdAt:new Date()}},{upsert:true,new:true}).lean()
     } catch(error) {
       if(error.code!==11000) throw error
@@ -40,7 +40,7 @@ async function sendGameReminder(actor, target, kind, gameId, version, result, ga
     if (row?.kind !== 'reminder' || row.text !== text || !row.gameNotice) return
     await push.publish(pair.memberIds,'direct',row._id)
     return {id:String(row._id),sender:'pet',senderId:String(actor._id),senderName:row.senderName,
-      conversationId:row.thread,kind:'reminder',text,gameNotice:true,gameId,gameKind,gameResult,gameOutcome,createdAt:row.createdAt}
+      conversationId:row.thread,kind:'reminder',text,gameNotice:true,gameId,gameKind,gameResult,gameOutcome,...guess,gameBoard:row.gameBoard,createdAt:row.createdAt}
   } catch(error) {
     // The game has already committed. Do not turn a reminder failure into a
     // failed move or encourage a client to submit the same move again.

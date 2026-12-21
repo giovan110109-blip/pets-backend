@@ -87,7 +87,7 @@ test('Gomoku: atomic competing starts and moves, per-pair state and turn notices
 })
 
 test('Gomoku: a completed game cannot accept moves and a rematch fences stale revisions', async () => {
-  const { store } = state()
+  const { store, rows } = state()
   let game = await store.start(a, b, 1, 1)
   for (let i = 0; i < 4; i += 1) {
     game = await store.move(b, a, game.id, game.version, 10, i)
@@ -96,6 +96,8 @@ test('Gomoku: a completed game cannot accept moves and a rematch fences stale re
   assert.equal(game.status, 'won')
   assert.equal(game.winner, 'black')
   assert.equal(game.turn, null)
+  assert.deepEqual(rows.get(pairKey(a,b)).pendingResults[0].card.gameBoard,
+    {moves:[16,10,17,25,18,40,19,55,20],line:[16,17,18,19,20]})
   assert.deepEqual(game.winningLine, Array.from({ length: 5 }, (_, i) => ({ x: 1 + i, y: 1 })))
   await assert.rejects(store.move(b, a, game.id, game.version, 7, 7), { status: 409 })
   await assert.rejects(store.start(b,a,7,7), {status:409})
@@ -167,6 +169,14 @@ test('Gomoku HTTP: require a current friend every read and write, keep the game 
     { headers: { Authorization: token } })
   assert.equal((await request('?peerId=' + b, '')).status, 401)
   assert.equal((await request('/start', 'fixtureC', { peerId: b, x: 7, y: 7 })).status, 404)
+  const invite = (await (await request('/start','fixtureA',{peerId:b,x:5,y:5})).json()).data.game
+  assert.equal((await request('/decline','fixtureA',{peerId:b,gameId:invite.id})).status,403)
+  const responseToInvite = await request('/decline','fixtureB',{peerId:a,gameId:invite.id})
+  assert.equal(responseToInvite.status,200)
+  assert.equal((await responseToInvite.json()).data.game.status,'declined')
+  assert.equal((await (await request('?peerId='+b,'fixtureA')).json()).data.game.status,'declined')
+  assert.equal(reminders.length,1)
+  notifications.length = reminders.length = 0
   const response = await request('/start', 'fixtureA', { peerId: b, x: 7, y: 7 })
   assert.equal(response.status, 200)
   assert.equal(response.headers.get('cache-control'), 'private, no-store')
@@ -192,18 +202,18 @@ test('Gomoku HTTP: require a current friend every read and write, keep the game 
   assert.equal(reminders[1][2],'gomokuResult')
   assert.equal(reminders[1][6],'peer')
   assert.match(reminders[1][5],/白棋获胜.*认输/)
-  const invite = (await (await request('/start','fixtureA',{peerId:b,x:5,y:5})).json()).data.game
-  assert.equal((await request('/decline','fixtureA',{peerId:b,gameId:invite.id})).status,403)
-  const responseToInvite = await request('/decline','fixtureB',{peerId:a,gameId:invite.id})
-  assert.equal(responseToInvite.status,200)
-  assert.equal((await responseToInvite.json()).data.game.status,'declined')
-  assert.equal((await (await request('?peerId='+b,'fixtureA')).json()).data.game.status,'declined')
-  assert.equal(reminders.length,3)
+  assert.deepEqual(reminders[1][8].gameBoard,{moves:[112,128,127],line:[]})
+  assert.equal((await request('/start','fixtureA',{peerId:b,x:5,y:5})).status,409)
+  const rematch = await request('/offer','fixtureA',{peerId:b,gameId:game.id,version:4,type:'rematch',decision:'request'})
+  assert.equal(rematch.status,200)
+  const offered = (await rematch.json()).data.game
+  assert.equal(offered.offer.type,'rematch')
+  assert.equal(reminders.length,2)
   accepted = false
   assert.equal((await request('/resign', 'fixtureB', { peerId:a, gameId:game.id, version:4 })).status, 404)
   assert.equal((await request('?peerId=' + a, 'fixtureB')).status, 404)
   assert.equal((await request('/move', 'fixtureB', { peerId: a, gameId: game.id, version: 1, x: 8, y: 8 })).status, 404)
-  assert.equal((await store.get(a, b)).version, 2)
+  assert.equal((await store.get(a, b)).version, offered.version)
 })
 
 test('Gomoku: pending invite can be cancelled or expires; a begun game does neither', async () => {
@@ -345,6 +355,7 @@ test('interrupted settlement, process restart and simultaneous replay send one c
   failed=false
   await Promise.all([replay(recovered,{},a,sendGameReminder),replay(recovered,{},b,sendGameReminder)])
   assert.equal(cards.size,1); assert.equal(saved.pendingResults.length,0)
+  assert.deepEqual([...cards.values()][0].gameBoard,{moves:[0,15],line:[]})
   assert.equal(saved.gameId,next.id); assert.equal(saved.moves.length,1)
   assert.deepEqual(saved.records[b],{wins:1,losses:0,draws:0})
 })

@@ -24,6 +24,16 @@ test('results have the same message id across retries and point to the original 
   assert.equal(row.conversationId,pair.conversationId)
   assert.equal((await finish()).id,row.id)
   assert.equal(db.size,1)
+  const {event,deliver} = require('../src/services/petResultOutbox')
+  const guess={gameGuess:'猫厕所',gameTerm:'猫砂盆'}
+  const intent=event({_id:a},{peerId:b},'drawResult',gameId,4,
+    {text:'猜对了！答案是「猫砂盆」。',outcome:'sender',guess},[a,b])
+  const sent=await deliver({updateOne:async()=>{}},gameId,intent,sendGameReminder)
+  assert.equal(sent.gameGuess,guess.gameGuess)
+  assert.equal(sent.gameTerm,guess.gameTerm)
+  const saved=new Messages([...db.values()].find(item=>item.gameKind==='draw'))
+  assert.equal(saved.gameGuess,guess.gameGuess)
+  assert.equal(saved.gameTerm,guess.gameTerm)
   pair.active=false
   assert.equal(await finish(),undefined)
 })

@@ -20,7 +20,14 @@ function makeStore({db,friend,notify=async()=>{},now=Date.now,assetSite=process.
   previewTransport=runtimeEnabled?'isolated-url':'bundle'}){
   const origin=runtimeEnabled?assetOrigin(assetSite):null
   if(!['isolated-url','bundle'].includes(previewTransport)||(!origin&&previewTransport!=='bundle'))throw Error('Invalid game preview mode')
-  const archive=makeArchiveStore(archiveDir)
+  let archive
+  try{archive=makeArchiveStore(archiveDir)}catch(error){if(runtimeEnabled)throw error}
+  async function checkAdminStorage(){
+    try{
+      if(!archive)throw Error('Missing archive binding')
+      await archive.check(true)
+    }catch{die('小游戏上传目录未配置或暂不可用',503)}
+  }
   const publicPath=(m)=>origin?origin+'/game-plugins/v1/'+m.id+'/'+m.version+'/':null
   const c=n=>db().collection('pet_plugin_v1_'+n)
   let indexed
@@ -239,7 +246,7 @@ function makeStore({db,friend,notify=async()=>{},now=Date.now,assetSite=process.
     const entry=row.archiveEntries.find(asset=>asset.path===path)
     return entry?archive.read(row.digest,row.archiveBytes,path,entry.bytes):null
   }
-  return {init,catalog,versions,importZip,preview,previewGet,previewAction,previewBundle,publish,unpublish,invite,list,asset,
+  return {init,checkAdminStorage,catalog,versions,importZip,preview,previewGet,previewAction,previewBundle,publish,unpublish,invite,list,asset,
     capabilities:{playerAvailable:runtimeEnabled,previewTransport,...(previewTransport==='bundle'?{previewLimits:PREVIEW_LIMITS}:{})},
     room:async(id,actor)=>R.view(await load(id,actor,false),actor,now()),
     accept:(id,actor)=>change(id,actor,false,R.accepted),

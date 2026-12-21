@@ -234,17 +234,21 @@ test('real isolated Mongo + HTTP: import, preview, publish/rollback, invite, pri
       const body=r.headers.get('content-type')?.includes('application/json')?await r.json():await r.text()
       return {status:r.status,headers:r.headers,body}
     }
-    const local=async(enabled,adminOnly=false)=>{
-      const app=createApp({business:true,gamePlugins:enabled,gamePluginAdmin:adminOnly,
-        gamePluginAssetOrigin:enabled?assetSite:undefined,gamePluginArchiveDir:archiveDir,checkReady:async()=>{},reader:{}})
+    const local=async(enabled,storage=true)=>{
+      const app=createApp({business:true,gamePlugins:enabled,
+        gamePluginAssetOrigin:enabled?assetSite:undefined,gamePluginArchiveDir:storage?archiveDir:'',checkReady:async()=>{},reader:{}})
       const server=http.createServer(app.callback());const p=await listen(server);t.after(()=>close(server))
       return 'http://127.0.0.1:'+p
     }
-    const off=await local(false),on=await local(true)
-    assert.equal((await wire(off)).status,404)
+    const off=await local(false,false),on=await local(true)
+    assert.equal((await wire(off,undefined,null)).status,401)
     assert.equal((await wire(on,undefined,null)).status,401)
     assert.equal((await wire(on,undefined,'Bearer legacy-fixture-admin-token')).status,401)
     assert.equal(checks,0)
+    const noStorage=await wire(off)
+    assert.equal(noStorage.status,503)
+    assert.match(noStorage.body.message,/上传目录/)
+    assert.equal((await wire(off,PLAYER+'/catalog?hostApi=1')).status,404)
     assert.equal((await wire(on,undefined,otherToken)).status,403,'a second real super-admin ID cannot enter')
     const allowed=await wire(on)
     assert.equal(allowed.status,200);assert.equal(allowed.headers.get('cache-control'),'private, no-store')
@@ -286,7 +290,7 @@ test('real isolated Mongo + HTTP: import, preview, publish/rollback, invite, pri
     const p=await startPreview()
     assert.equal(p.previewTransport,'bundle');assert.equal(p.entryUrl,null)
     const bundlePath=gamePath+'/preview/'+p.token+'/bundle'
-    assert.equal((await wire(on,bundlePath)).status,404)
+    assert.equal((await wire(on,bundlePath)).status,200)
     assert.equal((await wire(board,bundlePath,null)).status,401)
     assert.equal((await wire(board,bundlePath,otherToken)).status,403)
     sessionStatus=403
@@ -320,12 +324,13 @@ test('real isolated Mongo + HTTP: import, preview, publish/rollback, invite, pri
   })
 })
 
-test('default-off: both plugin API prefixes absent, existing health/Gomoku/Draw routes unchanged',async t=>{
+test('player flag independent of protected admin; health/Gomoku/Draw start without archives',async t=>{
   const {createApp}=require('../src/app'),http=require('node:http')
   for(const mode of [false,true]){
     const app=createApp({business:true,...(mode?{gamePlugins:true,gamePluginAssetOrigin:'https://assets.pet-plugin-demo.example.net',gamePluginArchiveDir:'/fixture/.pet-game-plugins'}:{}),checkReady:async()=>{},reader:{}})
     const server=http.createServer(app.callback()),base='http://127.0.0.1:'+await listen(server);t.after(()=>close(server))
-    for(const path of [PLAYER+'/catalog?hostApi=1',ADMIN+'/versions'])assert.equal((await fetch(base+path)).status,mode?401:404)
+    assert.equal((await fetch(base+PLAYER+'/catalog?hostApi=1')).status,mode?401:404)
+    assert.equal((await fetch(base+ADMIN+'/versions')).status,401)
     assert.equal((await fetch(base+'/healthz')).status,200)
     for(const path of ['/api/pets/games/gomoku/overview','/api/pets/games/draw/overview'])
       assert.equal((await fetch(base+path)).status,401)

@@ -6,8 +6,8 @@ const {HttpError,Response}=require('../../utils/response')
 const {makeStore}=require('../../services/gamePlugins/store')
 const {readBytes,LIMIT}=require('../../services/gamePlugins/package')
 const PLAYER='/api/pets/game-plugins', ADMIN='/api/admin/pet-game-plugins'
-function createRouter({store,user=getSessionUser,admin=getGamePluginAdmin,assetSite,archiveDir,players=true,sameOriginAdmin=false}={}){
-  store??=defaultStore(assetSite,archiveDir,players,sameOriginAdmin)
+function createRouter({store,user=getSessionUser,admin=getGamePluginAdmin,assetSite,archiveDir,players=true}={}){
+  store??=defaultStore(assetSite,archiveDir,players)
   const router=new Router()
   const permission=requireAdminPermission(GAME_PLUGIN_MANAGE)
   const wrap=fn=>async ctx=>{await store.init();ctx.body=Response.success(await fn(ctx,String(ctx.state.user._id),ctx.request.body||{}))}
@@ -17,6 +17,8 @@ function createRouter({store,user=getSessionUser,admin=getGamePluginAdmin,assetS
   }
   let importing=false,sendingBundle=false
   const p=auth(user),a=auth(admin)
+  const storage=async(ctx,next)=>{await store.checkAdminStorage();await next()}
+  const adminOnly=[a,permission,storage]
   if(players){
     router.get(PLAYER+'/catalog',p,wrap(async(ctx,u)=>{
       if(ctx.query.hostApi!=='1')throw new HttpError('不支持的插件 API 版本',400)
@@ -28,17 +30,17 @@ function createRouter({store,user=getSessionUser,admin=getGamePluginAdmin,assetS
     router.post(PLAYER+'/rooms/:id/actions',p,wrap(async(ctx,u,b)=>({room:await store.action(ctx.params.id,u,b)})))
     for(const list of ['rooms','history'])router.get(PLAYER+'/'+list,p,wrap((ctx,u)=>store.list(u,ctx.query.peerId,list==='history',ctx.query.cursor)))
   }
-  router.get(ADMIN+'/versions',a,permission,wrap(async()=>({versions:await store.versions(),...store.capabilities})))
-  router.post(ADMIN+'/imports',a,permission,wrap(async(ctx,u)=>{
+  router.get(ADMIN+'/versions',...adminOnly,wrap(async()=>({versions:await store.versions(),...store.capabilities})))
+  router.post(ADMIN+'/imports',...adminOnly,wrap(async(ctx,u)=>{
     if(ctx.request.type!=='application/zip')throw new HttpError('请上传 application/zip 原始包',415)
     if(Number(ctx.get('Content-Length'))>LIMIT)throw new HttpError('ZIP 过大',413)
     if(importing)throw new HttpError('已有 ZIP 正在校验，请稍后重试',429)
     importing=true
     try{return {version:await store.importZip(await readBytes(ctx.req,LIMIT),u)}}finally{importing=false}
   }))
-  router.post(ADMIN+'/:id/:version/preview',a,permission,wrap(async(ctx,u)=>({preview:await store.preview(ctx.params.id,ctx.params.version,u)})))
-  router.get(ADMIN+'/:id/:version/preview/:token',a,permission,wrap(async(ctx,u)=>({room:await store.previewGet(ctx.params.id,ctx.params.version,u,ctx.params.token)})))
-  if(sameOriginAdmin)router.get(ADMIN+'/:id/:version/preview/:token/bundle',a,permission,async ctx=>{
+  router.post(ADMIN+'/:id/:version/preview',...adminOnly,wrap(async(ctx,u)=>({preview:await store.preview(ctx.params.id,ctx.params.version,u)})))
+  router.get(ADMIN+'/:id/:version/preview/:token',...adminOnly,wrap(async(ctx,u)=>({room:await store.previewGet(ctx.params.id,ctx.params.version,u,ctx.params.token)})))
+  router.get(ADMIN+'/:id/:version/preview/:token/bundle',...adminOnly,async ctx=>{
     if(sendingBundle)throw new HttpError('正在读取另一个预览，请稍后重试',429)
     sendingBundle=true
     let workFinished=false,responseFinished=ctx.res.destroyed
@@ -59,14 +61,14 @@ function createRouter({store,user=getSessionUser,admin=getGamePluginAdmin,assetS
     }catch(error){responseFinished=true;throw error}
     finally{workFinished=true;release()}
   })
-  router.post(ADMIN+'/:id/:version/preview/:token/actions',a,permission,wrap(async(ctx,u,b)=>({room:await store.previewAction(ctx.params.id,ctx.params.version,u,ctx.params.token,b)})))
-  router.post(ADMIN+'/:id/:version/publish',a,permission,wrap(async(ctx,u)=>({version:await store.publish(ctx.params.id,ctx.params.version,u)})))
-  router.post(ADMIN+'/:id/unpublish',a,permission,wrap(async(ctx,u)=>store.unpublish(ctx.params.id,u)))
+  router.post(ADMIN+'/:id/:version/preview/:token/actions',...adminOnly,wrap(async(ctx,u,b)=>({room:await store.previewAction(ctx.params.id,ctx.params.version,u,ctx.params.token,b)})))
+  router.post(ADMIN+'/:id/:version/publish',...adminOnly,wrap(async(ctx,u)=>({version:await store.publish(ctx.params.id,ctx.params.version,u)})))
+  router.post(ADMIN+'/:id/unpublish',...adminOnly,wrap(async(ctx,u)=>store.unpublish(ctx.params.id,u)))
   return router
 }
-function defaultStore(assetSite,archiveDir,players,sameOriginAdmin){
+function defaultStore(assetSite,archiveDir,players){
   const {connection}=require('mongoose'),friends=require('../../services/petFriendService'),push=require('../../services/petChatPushService')
-  return makeStore({assetSite,archiveDir,runtimeEnabled:players,previewTransport:sameOriginAdmin?'bundle':'isolated-url',
+  return makeStore({assetSite,archiveDir,runtimeEnabled:players,previewTransport:'bundle',
     db:()=>connection.db,friend:async(actor,peer)=>{
     try{return (await friends.profile(actor,peer)).friendStatus==='friend'}catch(e){if(e.status===404||e.status===403)return false;throw e}
   },notify:(players,actor)=>push.publish(players,'dirty',actor)})

@@ -38,7 +38,7 @@ async function start(env = process.env) {
     await checkReady()
     const reader = makeAssetReader({ model: require('./models/petPublicAsset'), dir, publicPath: (file) => publicBase + '/' + file, sharp })
     const server = await new Promise((resolve, reject) => {
-      const instance = createApp({ reader, checkReady, business, releases, publicBase }).listen(port, host)
+      const instance = createApp({ reader, checkReady, business, releases, gamePlugins: env.PETS_GAME_PLUGINS_ENABLED === '1', gamePluginAssetOrigin:env.GIOVAN_GAME_PLUGIN_ASSET_ORIGIN, publicBase }).listen(port, host)
       instance.once('listening', () => resolve(instance)).once('error', reject)
     })
     const stopPush = business ? require('./services/petChatWebSocket').startPetChatWebSocket(server) : () => {}

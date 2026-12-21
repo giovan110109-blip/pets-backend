@@ -1,0 +1,237 @@
+'use strict'
+const test=require('node:test'),assert=require('node:assert/strict')
+const {randomUUID}=require('node:crypto')
+const {parsePackage,manifest}=require('../src/services/gamePlugins/package')
+const {roomEngine}=require('../src/services/gamePlugins/rooms')
+const {registry}=require('../src/services/gamePlugins/rules')
+const {makeStore}=require('../src/services/gamePlugins/store')
+const {staticServer}=require('../src/services/gamePlugins/staticServer')
+const {createRouter,PLAYER,ADMIN}=require('../src/routes/modules/petGamePlugins')
+const {HttpError}=require('../src/utils/response')
+const Koa=require('koa'),body=require('koa-body'),fs=require('node:fs/promises'),path=require('node:path'),os=require('node:os')
+const {spawnSync,spawn}=require('node:child_process'),{once}=require('node:events'),net=require('node:net')
+const m={schemaVersion:1,hostApi:1,id:'four-example',version:'1.0.0',name:'四连棋',description:'',mode:'turn-based',
+  rules:{template:'connect-n@1',config:{columns:7,rows:6,connect:4,turnSeconds:60}},players:{min:2,max:2},entry:'index.html',cover:'assets/cover.png'}
+const care={...m,id:'grow-together',mode:'shared-care',rules:{template:'shared-care@1',config:{species:'tree',growthTarget:20,cooldownSeconds:5}}}
+const action=(rev,col)=>({actionId:randomUUID(),expectedRevision:rev,type:'drop',payload:{column:col}})
+function pack(meta,more={}){
+  const files={'manifest.json':JSON.stringify(meta),'index.html':'<!doctype html><p>Hello</p>','assets/cover.png':'test',...more}
+  const out=spawnSync('python3',['-c','import zipfile,io,sys,json; b=io.BytesIO(); z=zipfile.ZipFile(b,"w",zipfile.ZIP_DEFLATED); [z.writestr(k,v) for k,v in json.load(sys.stdin).items()]; z.close(); sys.stdout.buffer.write(b.getvalue())'],{input:JSON.stringify(files)})
+  assert.equal(out.status,0,String(out.stderr));return out.stdout
+}
+test('package contract admits only known rule + mode, required files, strict resource names',async()=>{
+  assert.equal((await parsePackage(pack(m))).manifest.name,'四连棋')
+  assert.equal((await parsePackage(pack(care))).manifest.mode,'shared-care')
+  for(const meta of [{...m,mode:'shared-care'},{...m,id:'gomoku'},{...m,entry:'missing.html'},{...m,rules:{template:'unknown@1',config:{}}}])
+    await assert.rejects(parsePackage(pack(meta)),{status:400})
+  await assert.rejects(parsePackage(pack(m,{'setup.exe':'ignored'})),{status:400})
+  assert.throws(()=>manifest({...m,players:{min:1,max:2}}),{status:400})
+})
+test('room projection is per player, hidden information and receipts never appear; no board/turn assumption',()=>{
+  const secrets=['one','two']
+  const adapter={id:'private@1',modes:['other'],validate:()=>true,open:()=>({secrets}),start:({state})=>({state,status:'active',turnSeat:null,deadlineAt:null,result:null}),
+    project:({state,seat})=>({myValue:state.secrets[seat]}),expire:()=>assert.fail(),action:({state})=>({state,status:'active',turnSeat:null,deadlineAt:null,result:null})}
+  const r=roomEngine(registry([adapter])),game={...m,rules:{template:adapter.id,config:{}}},row=r.newRoom('id',game,['a','b'],0,true)
+  const normal={...row,preview:false}
+  for(const [i,u] of ['a','b'].entries()){
+    const v=r.view(normal,u,10000);assert.deepEqual(v.gameState,{myValue:secrets[i]});assert.equal(v.board,undefined)
+    assert.ok(!JSON.stringify(v).includes(secrets[1-i]));assert.equal(v.receipts,undefined);assert.equal(v.state,undefined)
+    assert.equal(r.expire(normal,99999999),normal)
+  }
+})
+test('connect-n permits only legal moves and stores server-calculated result; shared care never expires',()=>{
+  const e=roomEngine(),a='a',b='b';let r=e.accepted(e.newRoom('g',m,[a,b],0),1,1)
+  assert.throws(()=>e.move(r,1,action(1,0),2),{status:409})
+  for(const [i,c]of[0,1,0,1,0,1,0].entries())r=e.move(r,i%2,action(r.revision,c),i+2)
+  assert.deepEqual(r.result,{winnerSeat:0,reason:'line'});assert.equal(e.view(r,b,0).gameState.board[5][0],0)
+  let s=e.newRoom('w',care,[a,b],0);assert.equal(e.expire(s,99999999),s);s=e.accepted(s,1,1)
+  for(const i of [1,0])s=e.move(s,i,{actionId:randomUUID(),expectedRevision:s.revision,type:'care',payload:{}},2)
+  assert.equal(e.view(s,a,2).gameState.careCount,2);assert.equal(e.expire(s,99999999),s)
+  assert.throws(()=>e.move(s,0,{actionId:randomUUID(),expectedRevision:s.revision,type:'care',payload:{}},3),{status:409})
+})
+async function listen(server){server.listen(0,'127.0.0.1');await once(server,'listening');return server.address().port}
+const close=server=>new Promise(resolve=>{server.close(resolve);server.closeAllConnections?.()})
+test('real isolated Mongo + HTTP: import, preview, publish/rollback, invite, private state, restart, shared tree', {skip:!process.env.PET_PLUGIN_TEST_MONGOD,timeout:120000},async t=>{
+  const {MongoClient}=require('mongoose').mongo
+  const temp=await fs.mkdtemp(path.join(os.tmpdir(),'pets-plugin-fixture-'))
+  const probe=net.createServer();const mp=await listen(probe);await close(probe)
+  const proc=spawn(process.env.PET_PLUGIN_TEST_MONGOD,['--dbpath',temp,'--bind_ip','127.0.0.1','--port',String(mp),'--nounixsocket','--logpath',path.join(temp,'mongod.log')],{stdio:'ignore'})
+  const uri='mongodb://127.0.0.1:'+mp+'/plugin_test'
+  const client=new MongoClient(uri,{serverSelectionTimeoutMS:12000,heartbeatFrequencyMS:500})
+  const servers=[]
+  t.after(async()=>{for(const s of servers)await close(s);await client.close()
+    if(proc.exitCode===null && proc.signalCode===null){const end=once(proc,'exit');proc.kill('SIGTERM');await end}
+    await fs.rm(temp,{recursive:true,force:true})})
+  await client.connect();const db=client.db()
+  const a='a'.repeat(24),b='b'.repeat(24),c='c'.repeat(24),admin='d'.repeat(24)
+  let time=Date.now(),notified=0
+  const assetSite='https://assets.pet-plugin-demo.example.net'
+  const opts={assetSite,db:()=>db,now:()=>time,friend:async(x,y)=>[a,b].includes(x)&&[a,b].includes(y)&&x!==y,notify:async()=>{notified++}}
+  let store=makeStore(opts)
+  const api=async()=>{
+    const app=new Koa()
+    app.use(async(ctx,next)=>{try{await next()}catch(e){ctx.status=e.status||500;ctx.body={message:e.message,details:e.details}}})
+    app.use(body({multipart:false,urlencoded:false,text:false}))
+    const resolve=async(auth)=>{const id=String(auth).replace(/^Bearer /,'');if(![a,b,c,admin].includes(id))throw new HttpError('auth',401);return {_id:id,roles:id===admin?[{code:'admin-plus'}]:[]}}
+    const router=createRouter({store,user:resolve,admin:resolve});app.use(router.routes())
+    const server=require('node:http').createServer(app.callback()),port=await listen(server);servers.push(server)
+    return async(url,u,data,code=200)=>{
+      const isBytes=Buffer.isBuffer(data);const res=await fetch('http://127.0.0.1:'+port+url,{method:data===undefined?'GET':'POST',headers:{Authorization:'Bearer '+u,...(data===undefined?{}:{'Content-Type':isBytes?'application/zip':'application/json'})},body:data===undefined?undefined:isBytes?data:JSON.stringify(data)})
+      const obj=await res.json();assert.equal(res.status,code,JSON.stringify(obj));return obj.data||obj
+    }
+  }
+  let call=await api()
+  const getCatalogue=u=>call(PLAYER+'/catalog?hostApi=1',u)
+  const save=async(meta,bytes)=>{
+    const base=ADMIN+'/'+meta.id+'/'+meta.version
+    await call(ADMIN+'/imports',admin,bytes||pack(meta));await call(base+'/publish',admin,{},409)
+    const {preview}=await call(base+'/preview',admin,{});assert.equal(preview.room.selfSeat,0)
+    const previewURL=base+'/preview/'+preview.token
+    assert.equal((await call(previewURL,admin)).room.id,preview.room.id)
+    let r=preview.room
+    const cols=meta.mode==='turn-based'?[0,1,0,1,0,1,0]:[0,0]
+    for(const col of cols){
+      const input=meta.mode==='turn-based'?action(r.revision,col):{actionId:randomUUID(),expectedRevision:r.revision,type:'water',payload:{}}
+      r=(await call(previewURL+'/actions',admin,input)).room
+    }
+    await call(base+'/publish',admin,{})
+  }
+  const fixtureDir=process.env.PET_PLUGIN_TEST_KIT_DIR
+  const inputs={}
+  if(fixtureDir){
+    for(const id of ['four-in-a-row','grow-together']){
+      const location=path.join(temp,id+'.zip')
+      const out=spawnSync('python3',['-B',path.join(fixtureDir,'tools/package.py'),'pack',path.join(fixtureDir,'examples',id),location])
+      assert.equal(out.status,0,String(out.stderr));inputs[id]=await fs.readFile(location)
+    }
+  }
+  const chess=fixtureDir?{...m,id:'four-in-a-row'}:m
+  await call(ADMIN+'/versions',a,undefined,403);await call(PLAYER+'/catalog?hostApi=1','invalid',undefined,401)
+  await save(chess,inputs[chess.id]);await save(care,inputs[care.id]);assert.equal(notified,0)
+  const games=(await getCatalogue(a)).games;assert.equal(games.length,2)
+  const assets=staticServer({assetSite,asset:store.asset,adminOrigin:'https://admin.giovan.cn'});servers.push(assets);const sp=await listen(assets)
+  const imgUrl=new URL(games[0].entryUrl)
+  const stat=await new Promise((resolve,reject)=>require('node:http').get({host:'127.0.0.1',port:sp,path:imgUrl.pathname,headers:{Host:imgUrl.host}},async res=>{let data='';for await(const part of res)data+=part;resolve({status:res.statusCode,headers:res.headers,data})}).on('error',reject))
+  assert.equal(stat.status,200);assert.match(stat.headers['content-security-policy'],/connect-src 'none'/);assert.ok(stat.data.length)
+  assert.equal((await fetch('http://127.0.0.1:'+sp+imgUrl.pathname)).status,404)
+  const req={requestId:randomUUID(),peerId:b,gameId:chess.id}
+  await call(PLAYER+'/invites',a,req,409);await getCatalogue(b)
+  const r=(await call(PLAYER+'/invites',a,req)).room
+  assert.equal((await call(PLAYER+'/invites',a,req)).room.id,r.id);assert.equal((await call(PLAYER+'/rooms?peerId='+a,b)).rooms[0].id,r.id)
+  await call(PLAYER+'/rooms/'+r.id,c,undefined,404);await call(PLAYER+'/invites/'+r.id+'/accept',a,{},403)
+  let active=(await call(PLAYER+'/invites/'+r.id+'/accept',b,{})).room
+  const moves=PLAYER+'/rooms/'+r.id+'/actions', first=action(active.revision,0)
+  await call(moves,b,action(active.revision,0),409)
+  const duplicates=await Promise.all([call(moves,a,first),call(moves,a,first)]);assert.equal(duplicates[0].room.revision,duplicates[1].room.revision)
+  active=duplicates[0].room
+  await save({...chess,version:'1.0.1'});assert.equal((await call(PLAYER+'/rooms/'+r.id,a)).room.gameVersion,'1.0.0')
+  const latest=(await call(PLAYER+'/invites',a,{...req,requestId:randomUUID()})).room;assert.equal(latest.gameVersion,'1.0.1')
+  await call(ADMIN+'/'+chess.id+'/1.0.0/publish',admin,{});assert.equal((await getCatalogue(a)).games.find(g=>g.id===chess.id).version,'1.0.0')
+  await call(ADMIN+'/'+chess.id+'/unpublish',admin,{});assert.ok(!(await getCatalogue(a)).games.find(g=>g.id===chess.id))
+  for(const [i,col]of [1,0,1,0,1,0].entries())active=(await call(moves,i%2?a:b,action(active.revision,col))).room
+  assert.deepEqual(active.result,{winnerSeat:0,reason:'line'});assert.ok((await call(PLAYER+'/history',a)).rooms.some(x=>x.id===active.id))
+  const tree=(await call(PLAYER+'/invites',a,{...req,gameId:care.id,requestId:randomUUID()})).room
+  const reverse=(await call(PLAYER+'/invites',b,{...req,peerId:a,gameId:care.id,requestId:randomUUID()})).room;assert.equal(reverse.id,tree.id)
+  let s=(await call(PLAYER+'/invites/'+tree.id+'/accept',b,{})).room
+  const water=(s)=>({actionId:randomUUID(),expectedRevision:s.revision,type:'water',payload:{}})
+  const change=PLAYER+'/rooms/'+s.id+'/actions', firstCare=water(s);s=(await call(change,a,firstCare)).room
+  const other=(await call(PLAYER+'/rooms/'+s.id,b)).room;assert.equal(other.gameState.careCount,1);assert.equal(other.gameState.nextCareAt,null);assert.notEqual(s.gameState.nextCareAt,null)
+  s=(await call(change,b,water(s))).room;await call(change,b,water(s),409)
+  store=makeStore(opts);call=await api();time+=3*86400000
+  s=(await call(PLAYER+'/rooms/'+s.id,a)).room;assert.equal(s.status,'active');assert.equal(s.deadlineAt,null);assert.equal(s.result,null);assert.equal(s.gameState.growth,4)
+  assert.equal((await call(change,a,firstCare)).room.revision,s.revision)
+  let last;for(let i=0;i<2051;i++){time+=6000;last=water(s);s=(await call(change,a,last)).room}
+  assert.equal((await call(change,a,firstCare)).room.revision,s.revision)
+  assert.equal(s.gameState.stage,'mature');assert.equal(s.status,'active')
+  assert.equal(s.gameState.careCount,2053);assert.ok((await db.collection('pet_plugin_v1_rooms').findOne({_id:s.id})).receipts.length<128)
+  assert.ok(await db.collection('pet_plugin_v1_receipts').countDocuments({})>1900)
+  // Isolated fixture: none of the built-in games or real chat collections were written.
+  assert.ok((await db.listCollections({},{nameOnly:true}).toArray()).every(x=>x.name.startsWith('pet_plugin_v1_')))
+
+  await t.test('management over the real Pets app uses current product entitlement plus current database role', async t=>{
+    const http=require('node:http'),mongoose=require('mongoose'),{createApp}=require('../src/app')
+    const {configureAuthority,GAME_PLUGIN_MANAGE}=require('../src/services/petAccountService')
+    const actor=new mongoose.Types.ObjectId(a),other=new mongoose.Types.ObjectId(b),owner=new mongoose.Types.ObjectId(),manager=new mongoose.Types.ObjectId(),menu=new mongoose.Types.ObjectId()
+    await db.collection('users').insertMany([
+      {_id:actor,username:'xiajq',roleIds:[owner],status:'active'},
+      {_id:other,username:'another-admin',roleIds:[owner],status:'active'},
+    ])
+    await db.collection('roles').insertMany([{_id:owner,code:'admin-plus',status:'active'},{
+      _id:manager,code:'test-manager',status:'active',actionKeys:[GAME_PLUGIN_MANAGE],menuIds:[menu],
+    }])
+    await db.collection('menus').insertOne({_id:menu,actions:[{key:GAME_PLUGIN_MANAGE,status:'active'}]})
+    await mongoose.connect(uri,{autoIndex:false,autoCreate:false,serverSelectionTimeoutMS:4000})
+    t.after(()=>mongoose.disconnect())
+    const token='Bearer pets_'+'b'.repeat(64),otherToken='Bearer pets_'+'a'.repeat(64)
+    let sessionStatus=200, checks=0, otherAuthorityCalls=0
+    const upstream=http.createServer((req,res)=>{
+      if(req.url!=='/api/pets/auth/session' || req.method!=='GET') {
+        otherAuthorityCalls++;res.writeHead(500).end();return
+      }
+      checks++
+      const id=req.headers.authorization===token?a:req.headers.authorization===otherToken?b:null
+      const status=!id?401:
+        req.headers['x-pets-session-read']?500:sessionStatus
+      res.writeHead(status,{'Content-Type':'application/json'})
+      res.end(JSON.stringify({success:status===200,data:status===200?{
+        // The token determines ID, even if a supplied display name claims to be the owner.
+        account:{id,username:'xiajq',roleId:'pet-avatar-not-rbac'},
+      }:null}))
+    })
+    const ap=await listen(upstream);t.after(()=>close(upstream))
+    configureAuthority({PETS_AUTHORITY_ORIGIN:'http://127.0.0.1:'+ap})
+    const wire=async(opened,url=ADMIN+'/versions',bearer=token,bin)=>{
+      const r=await fetch(opened+url,{method:bin===undefined?'GET':'POST',headers:{
+        ...(bearer?{Authorization:bearer}:{}),...(bin===undefined?{}:{'Content-Type':'application/zip'}),
+      },body:bin})
+      const body=r.headers.get('content-type')?.includes('application/json')?await r.json():await r.text()
+      return {status:r.status,headers:r.headers,body}
+    }
+    const local=async enabled=>{
+      const app=createApp({business:true,gamePlugins:enabled,gamePluginAssetOrigin:assetSite,checkReady:async()=>{},reader:{}})
+      const server=http.createServer(app.callback());const p=await listen(server);t.after(()=>close(server))
+      return 'http://127.0.0.1:'+p
+    }
+    const off=await local(false),on=await local(true)
+    assert.equal((await wire(off)).status,404)
+    assert.equal((await wire(on,undefined,null)).status,401)
+    assert.equal((await wire(on,undefined,'Bearer legacy-fixture-admin-token')).status,401)
+    assert.equal(checks,0)
+    assert.equal((await wire(on,undefined,otherToken)).status,403,'a second real super-admin ID cannot enter')
+    const allowed=await wire(on)
+    assert.equal(allowed.status,200);assert.equal(allowed.headers.get('cache-control'),'private, no-store')
+    assert.equal(allowed.body.data.versions.length,3)
+    assert.equal((await wire(on,ADMIN+'/imports',token,pack({...m,id:'extra-fixture-game'}))).status,200)
+    sessionStatus=401
+    assert.equal((await wire(on)).status,401,'expired session cannot reuse a cached success')
+    sessionStatus=403
+    assert.equal((await wire(on)).status,403,'entitlement revoked/product disabled by existing authority')
+    sessionStatus=503
+    assert.equal((await wire(on)).status,503,'unavailable authority fails closed')
+    sessionStatus=200
+    await db.collection('roles').updateOne({_id:owner},{$set:{status:'inactive'}})
+    assert.equal((await wire(on)).status,403,'active player with no live active admin role is not an administrator')
+    await db.collection('users').updateOne({_id:actor},{$set:{roleIds:[manager]}})
+    assert.equal((await wire(on)).status,200,'existing delegated role and assigned action definition')
+    await db.collection('menus').updateOne({_id:menu},{$set:{actions:[]}})
+    assert.equal((await wire(on)).status,403,'an orphaned action key is not a live privilege')
+    await db.collection('roles').updateOne({_id:owner},{$set:{status:'active'}})
+    await db.collection('users').updateOne({_id:actor},{$set:{roleIds:[owner],petOnlyAccount:true}})
+    assert.equal((await wire(on)).status,403,'product-only account is not an administrator')
+    await db.collection('users').updateOne({_id:actor},{$set:{petOnlyAccount:false,status:'disabled'}})
+    assert.equal((await wire(on)).status,403,'disabled local authority record fails closed')
+    assert.equal(otherAuthorityCalls,0,'no second login or separate admin verify path')
+  })
+})
+
+test('default-off: both plugin API prefixes absent, existing health/Gomoku/Draw routes unchanged',async t=>{
+  const {createApp}=require('../src/app'),http=require('node:http')
+  for(const mode of [false,true]){
+    const app=createApp({business:true,...(mode?{gamePlugins:true,gamePluginAssetOrigin:'https://assets.pet-plugin-demo.example.net'}:{}),checkReady:async()=>{},reader:{}})
+    const server=http.createServer(app.callback()),base='http://127.0.0.1:'+await listen(server);t.after(()=>close(server))
+    for(const path of [PLAYER+'/catalog?hostApi=1',ADMIN+'/versions'])assert.equal((await fetch(base+path)).status,mode?401:404)
+    assert.equal((await fetch(base+'/healthz')).status,200)
+    for(const path of ['/api/pets/games/gomoku/overview','/api/pets/games/draw/overview'])
+      assert.equal((await fetch(base+path)).status,401)
+  }
+})

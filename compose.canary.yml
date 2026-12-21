@@ -14,6 +14,8 @@ services:
       LOG_DIR: /tmp/pets-logs
       PETS_CANARY_BIND_ALIAS: pets-backend-internal
       PETS_ACTION_VISIBILITY_ENABLED: "${PETS_ACTION_VISIBILITY_ENABLED:-0}"
+      PETS_GAME_PLUGINS_ENABLED: "${PETS_GAME_PLUGINS_ENABLED:-0}"
+      GIOVAN_GAME_PLUGIN_ASSET_ORIGIN: "${GIOVAN_GAME_PLUGIN_ASSET_ORIGIN:-}"
       PETS_AUTHORITY_ORIGIN: http://pets-gateway-internal:19001
       PETS_PRODUCT_AUTHORITY_ORIGIN: http://pets-gateway-internal:19002
     volumes:
@@ -50,6 +52,7 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     environment:
+      PETS_GAME_PLUGINS_ENABLED: "${PETS_GAME_PLUGINS_ENABLED:-0}"
       PETS_LEGACY_ORIGIN: http://homepage-server:8998
       PETS_CANARY_BIND_ALIAS: pets-gateway-internal
       PETS_CANARY_BACKEND_HOST: pets-backend-internal

@@ -129,7 +129,7 @@ async function main(){
       return send(res,200,{success:true,code:200,data:{account:t.account}})
     }catch{return sessionError(res,{status:503})}
   }
-  const account=http.createServer((req,res)=>{
+  const account=http.createServer(async(req,res)=>{
     if(req.method!=='GET'||req.url!==authorityPath)return err(res,404,'未提供此接口')
     return replySession(req,res,req.headers['x-pets-session-read']==='1')
   })
@@ -166,6 +166,8 @@ async function main(){
         res.once?.('finish',()=>forgetSession(bearer))
         return pipe(req,res,8998)
       }
+      if(process.env.PETS_GAME_PLUGINS_ENABLED==='1' && ['GET','POST'].includes(req.method) &&
+         /^\/api\/(?:pets\/game-plugins|admin\/pet-game-plugins)(?:\/|$)/.test(pathname))return pipe(req,res,target)
       if(/^\/api\/pets\/(?:assets|friends|chat|quick-reminders|reminders|social|presence|games)(?:\/|$)/.test(pathname)||
          pathname==='/api/upload'&&req.headers['x-pets-public-asset']==='1')return pipe(req,res,target)
       return err(res,404,'此联调入口不代理其他产品或发版')

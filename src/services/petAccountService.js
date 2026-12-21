@@ -79,6 +79,47 @@ async function getAdminUser(authorization) {
     roles: user.roles, permissionCodes: user.permissionCodes }
 }
 
+const GAME_PLUGIN_MANAGE = 'admin.pet-game-plugins.manage'
+const GAME_PLUGIN_ADMIN_USERNAME = 'xiajq'
+
+async function getGamePluginAdmin(authorization) {
+  // This management path is deliberately not in reusableSessionReads.
+  // The original Pets session validates the account, credential version and product grant live.
+  const account = await getSessionUser(authorization)
+  let roles, permissionCodes
+  try {
+    const { db } = mongoose.connection
+    const user = await db.collection('users').findOne({ _id: account._id, status: 'active', username: GAME_PLUGIN_ADMIN_USERNAME },
+      { projection: { username: 1, roleIds: 1, petOnlyAccount: 1 } })
+    if (user?.username !== GAME_PLUGIN_ADMIN_USERNAME || user.petOnlyAccount === true ||
+      !Array.isArray(user.roleIds) || !user.roleIds.length)
+      throw new HttpError('当前账号没有小游戏管理权限', 403)
+    const assigned = await db.collection('roles').find({
+      _id: { $in: user.roleIds }, status: 'active',
+      $or: [{ code: 'admin-plus' }, { actionKeys: GAME_PLUGIN_MANAGE }],
+    }, { projection: { code: 1, menuIds: 1 } }).toArray()
+    roles = assigned.some(role => role.code === 'admin-plus') ? [{ code: 'admin-plus' }] : []
+    permissionCodes = []
+    if (!roles.length) {
+      const menuIds = assigned.flatMap(role => Array.isArray(role.menuIds) ? role.menuIds : [])
+      if (menuIds.length) {
+        const menus = await db.collection('menus').find({ _id: { $in: menuIds } },
+          { projection: { actions: 1 } }).toArray()
+        // As in the original RBAC, granting an action key alone is not sufficient:
+        // an assigned role must also have a menu that defines that action.
+        if (menus.some(menu => Array.isArray(menu.actions) && menu.actions.some(action => {
+          const key = action?.key || action?.code || action?.value
+          return typeof key === 'string' && key.trim() === GAME_PLUGIN_MANAGE && action.status !== 'inactive'
+        }))) permissionCodes = [GAME_PLUGIN_MANAGE]
+      }
+    }
+  } catch (error) {
+    if (error instanceof HttpError) throw error
+    throw unknown()
+  }
+  return { _id: account._id, roles, permissionCodes }
+}
+
 async function checkPeer(user) {
   const id = String(user?._id ?? '')
   if (!ID.test(id) || user.status !== 'active') throw new HttpError('账号已禁用或不存在', 403)
@@ -116,4 +157,4 @@ const reusableSessionReads = /^\/api\/pets\/(?:social(?:\/(?:capabilities|recent
 const runInAuthorityScope = (ctx, next) => scope.run({
   grants: new Map(), readOnly: (ctx.method === 'GET' || ctx.method === 'HEAD') && reusableSessionReads.test(ctx.path),
 }, next)
-module.exports = { PRODUCT_CODE, configureAuthority, getSessionUser, getAdminUser, assertProductAccess, getPetRelationship, runInAuthorityScope }
+module.exports = { PRODUCT_CODE, configureAuthority, getSessionUser, getAdminUser, getGamePluginAdmin, GAME_PLUGIN_MANAGE, assertProductAccess, getPetRelationship, runInAuthorityScope }

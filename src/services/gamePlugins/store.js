@@ -1,0 +1,212 @@
+'use strict'
+const {randomUUID,randomBytes}=require('node:crypto')
+const {HttpError}=require('../../utils/response')
+const {parsePackage,idOK,versionOK}=require('./package')
+const R=require('./rooms')
+const {rule}=require('./rules')
+const die=(m,s)=>{throw new HttpError(m,s)}
+const validPeer=v=>typeof v==='string'&&/^[a-f0-9]{24}$/.test(v)
+const roomId=v=>typeof v==='string'&&/^[a-f0-9]{40}$/.test(v)
+function assetOrigin(value){
+  let u;try{u=new URL(value)}catch{throw Error('Dedicated game asset origin required')}
+  const h=u.hostname
+  if(u.protocol!=='https:'||u.origin!==value||u.port||!/(?:^|\.)[a-z][a-z0-9-]*\.[a-z]{2,}$/.test(h)||h==='giovan.cn'||h.endsWith('.giovan.cn')||h.endsWith('.invalid')||h.endsWith('.localhost'))throw Error('Dedicated HTTPS site required for game assets')
+  return u.origin
+}
+function makeStore({db,friend,notify=async()=>{},now=Date.now,assetSite=process.env.GIOVAN_GAME_PLUGIN_ASSET_ORIGIN}){
+  const origin=assetOrigin(assetSite)
+  const publicPath=(m)=>origin+'/game-plugins/v1/'+m.id+'/'+m.version+'/'
+  const c=n=>db().collection('pet_plugin_v1_'+n)
+  let indexed
+  async function init(){
+    if(!indexed) indexed=Promise.all([
+      c('rooms').createIndex({players:1,preview:1,createdAt:-1,_id:-1}),
+      c('rooms').createIndex({previewUntil:1},{expireAfterSeconds:0}),
+      c('versions').createIndex({id:1,createdAt:-1}),
+      c('players').createIndex({until:1},{expireAfterSeconds:0}),
+      c('previews').createIndex({until:1},{expireAfterSeconds:0})
+    ]).catch(e=>{indexed=null;throw e})
+    await indexed
+  }
+  const version=async(id,v)=>idOK(id)&&versionOK(v)?c('versions').findOne({_id:id+'@'+v}):null
+  const metadata=(row,url=publicPath(row.manifest))=>{const m=row.manifest;return {...m,entryUrl:url+m.entry,coverUrl:url+m.cover}}
+  const adminView=(row,active)=>({id:row.id,version:row.manifest.version,name:row.manifest.name,manifest:row.manifest,
+    status:active===row.manifest.version?'published':row.publishedAt?'archived':'draft',digest:row.digest,
+    previewed:!!row.previewedAt,createdAt:new Date(row.createdAt).toISOString()})
+  async function importZip(bytes,actor){
+    const {files,digest,manifest:m}=await parsePackage(bytes),id=m.id+'@'+m.version
+    if(await version(m.id,m.version))die('该游戏版本已经存在',409)
+    const group=randomUUID()
+    try{
+      for(const [name,data] of files)await c('assets').insertOne({_id:group+'/'+name,data})
+      const row={_id:id,id:m.id,manifest:m,group,digest,createdAt:now(),createdBy:actor}
+      await c('versions').insertOne(row);return adminView(row)
+    }catch(e){
+      await c('assets').deleteMany({_id:{$gte:group+'/',$lt:group+'0'}})
+      if(e.code===11000)die('该游戏版本已经存在',409);throw e
+    }
+  }
+  async function catalog(actor){
+    const time=now(), until=new Date(time+7*86400000)
+    await c('players').updateOne({_id:actor},{$set:{until}},{upsert:true})
+    const pointers=await c('catalog').find({enabled:true}).sort({_id:1}).limit(500).toArray()
+    const list=await c('versions').find({_id:{$in:pointers.map(p=>p._id+'@'+p.version)}}).toArray()
+    return list.map(row=>metadata(row)).sort((a,b)=>a.name.localeCompare(b.name))
+  }
+  async function versions(){
+    const rows=await c('versions').find({}).sort({createdAt:-1}).limit(500).toArray()
+    const pointers=await c('catalog').find({enabled:true},{projection:{version:1}}).toArray()
+    const active=new Map(pointers.map(p=>[p._id,p.version]))
+    return rows.map(row=>adminView(row,active.get(row.id)))
+  }
+  async function preview(id,v,actor){
+    const row=await version(id,v);if(!row)die('找不到版本',404)
+    const token=randomBytes(24).toString('hex'),time=now(),until=new Date(time+600000)
+    const url=origin+'/game-plugins/preview/'+token+'/'
+    const game=metadata(row,url), r=R.newRoom(keyPreview(token),game,[actor,'preview:'+actor],time,true)
+    r.previewUntil=until
+    await c('previews').insertOne({_id:token,versionKey:row._id,until,actor,roomId:r._id})
+    await c('rooms').insertOne(r)
+    return {token,room:R.view(r,actor,time),entryUrl:game.entryUrl,expiresAt:until}
+  }
+  function keyPreview(token){return token.slice(0,40)}
+  async function previewGet(id,v,actor,token){
+    if(typeof token!=='string'||!/^[a-f0-9]{48}$/.test(token))die('预览已过期',404)
+    const p=await c('previews').findOne({_id:token,versionKey:id+'@'+v,actor,until:{$gt:new Date(now())}})
+    if(!p)die('预览已过期',404)
+    return R.view(await load(p.roomId,actor,true),actor,now())
+  }
+  async function previewAction(id,v,actor,token,input){
+    if(typeof token!=='string'||!/^[a-f0-9]{48}$/.test(token))die('预览已过期',404)
+    const p=await c('previews').findOne({_id:token,versionKey:id+'@'+v,actor,until:{$gt:new Date(now())}})
+    if(!p)die('预览已过期',404)
+    const result=await change(p.roomId,actor,true,(r,_,time)=>{
+      const old = r.receipts.find(x=>x.id===String(input.actionId).toLowerCase())
+      const seat=old?.seat??r.turnSeat??input.previewSeat??(r.revision%2)
+      if(seat!==0&&seat!==1)die('预览已结束',409)
+      return R.move(r,seat,input,time)
+    })
+    const internal=await load(p.roomId,actor,true)
+    if(rule(internal.rules.template).previewReady(internal)){
+      await c('versions').updateOne({_id:p.versionKey},{$set:{previewedAt:now(),previewedBy:actor}})
+    }
+    return result
+  }
+  async function publish(id,v,actor){
+    const row=await version(id,v)
+    if(!row)die('找不到版本',404)
+    if(!row.previewedAt)die('请先完成一次预览对局',409)
+    const t=now()
+    // Mark assets readable before switching the live pointer; active rooms can still read old versions.
+    await c('versions').updateOne({_id:row._id},{$set:{publishedAt:t,publishedBy:actor}})
+    await c('catalog').updateOne({_id:id},{$set:{enabled:true,version:v,updatedAt:t,updatedBy:actor}},{upsert:true})
+    return adminView({...row,publishedAt:t},v)
+  }
+  async function unpublish(id,actor){
+    if(!idOK(id))die('游戏 ID 无效',400)
+    const result=await c('catalog').updateOne({_id:id},{$set:{enabled:false,updatedAt:now(),updatedBy:actor}})
+    if(!result.matchedCount)die('找不到游戏',404)
+    return {id,status:'unpublished'}
+  }
+  async function authorise(actor,peer){
+    if(!validPeer(peer)||actor===peer)die('无效的好友',400)
+    if(!await friend(actor,peer))die('仅限当前好友',404)
+  }
+  async function announce(r,actor){if(!r.preview)await notify(r.players,actor).catch(()=>{})}
+  async function invite(actor,{peerId,gameId,requestId}){
+    await authorise(actor,peerId)
+    if(!R.uuid(requestId)||!idOK(gameId))die('邀请参数无效',400)
+    let _id=R.key(actor,requestId)
+    const replay=async(row)=>{
+      if(!row.players.includes(actor)||!row.players.includes(peerId)||row.gameId!==gameId)die('邀请编号已被使用',409)
+      return R.view(await current(row),actor,now())
+    }
+    const exists=await c('rooms').findOne({_id});if(exists)return replay(exists)
+    if(!await c('players').findOne({_id:peerId,until:{$gt:new Date(now())}}))die('好友尚未启用扩展游戏',409)
+    const ptr=await c('catalog').findOne({_id:gameId,enabled:true})
+    const row=ptr&&await version(gameId,ptr.version);if(!row)die('游戏未上架',404)
+    if(rule(row.manifest.rules.template).persistentPair){
+      _id=R.key([actor,peerId].sort().join(':')+':'+gameId,'shared')
+      const same=await c('rooms').findOne({_id});if(same)return replay(same)
+    }
+    const time=now(),r=R.newRoom(_id,metadata(row),[actor,peerId],time)
+    if(await c('rooms').countDocuments({players:actor,preview:false,createdAt:{$gte:time-60000}},{limit:30})>=30)die('请稍后再发邀请',429)
+    try{await c('rooms').insertOne(r)}catch(e){if(e.code!==11000)throw e;return replay(await c('rooms').findOne({_id}))}
+    await announce(r,actor);return R.view(r,actor,time)
+  }
+  async function current(r){
+    for(let n=0;n<4;n++){
+      if(!r)die('没有这场对局',404)
+      const next=R.expire(r,now());if(next===r)return r
+      if((await c('rooms').replaceOne({_id:r._id,revision:r.revision},next)).matchedCount)return next
+      r=await c('rooms').findOne({_id:r._id})
+    }
+    die('对局正在同步',409)
+  }
+  async function load(id,actor,preview){
+    if(!roomId(id))die('没有这场对局',404)
+    const r=await c('rooms').findOne({_id:id,players:actor,preview})
+    if(!r|| (preview && (r.players[0]!==actor||r.previewUntil<=new Date(now()))))die('没有这场对局',404)
+    if(!preview)await authorise(actor,r.players[1-r.players.indexOf(actor)])
+    return current(r)
+  }
+  async function change(id,actor,preview,apply,input){
+    let r=await load(id,actor,preview)
+    for(let i=0;i<4;i++){
+      const t=now(),seat=r.players.indexOf(actor)
+      if(input && r.receipts.length>=128){
+        const past=r.receipts.slice(0,-64)
+        // Only previously committed receipts are archived; preserve them durably before pruning a room.
+        const ops=past.map(item=>({updateOne:{filter:{_id:id+':'+item.seat+':'+item.id},update:{$setOnInsert:{...item}},upsert:true}}))
+        try{await c('receipts').bulkWrite(ops,{ordered:false})}catch(e){
+          if(!e.writeErrors?.length||!e.writeErrors.every(w=>w.code===11000))throw e
+        }
+        r={...r,receipts:r.receipts.slice(-64),hasArchivedReceipts:true}
+      }
+      if(input && r.hasArchivedReceipts && R.uuid(input.actionId)){
+        const prior=await c('receipts').findOne({_id:id+':'+seat+':'+input.actionId.toLowerCase()})
+        if(prior){const ref={...r,receipts:[prior]};R.move(ref,seat,input,t);return R.view(r,actor,t)}
+      }
+      let next
+      try{next=apply(r,seat,t)}catch(e){if(e.status===409)e.details={room:R.view(r,actor,t)};throw e}
+      if(next===r)return R.view(r,actor,t)
+      const result=await c('rooms').replaceOne({_id:r._id,revision:r.revision},next)
+      if(result.matchedCount){await announce(next,actor);return R.view(next,actor,t)}
+      r=await load(id,actor,preview)
+    }
+    throw new HttpError('对局已更新',409,{room:R.view(r,actor,now())})
+  }
+  async function list(actor,peer,history,cursor){
+    if(peer)await authorise(actor,peer)
+    const q={players:peer?{$all:[actor,peer]}:actor,preview:false}
+    if(history)q.status={$in:['finished','cancelled']}
+    if(cursor){
+      const match=typeof cursor==='string'&&/^(\d{10,15}):([a-f0-9]{40})$/.exec(cursor)
+      if(!match)die('翻页位置无效',400)
+      const t=Number(match[1]);q.$or=[{createdAt:{$lt:t}},{createdAt:t,_id:{$lt:match[2]}}]
+    }
+    const rows=await c('rooms').find(q).sort({createdAt:-1,_id:-1}).limit(51).toArray()
+    const visible=[],peers=new Map()
+    for(const row of rows.slice(0,50)){
+      const other=row.players[1-row.players.indexOf(actor)]
+      if(!peer&&!peers.has(other))peers.set(other,await friend(actor,other))
+      if(peer||peers.get(other))visible.push(R.view(await current(row),actor,now()))
+    }
+    const last=rows[49];return {rooms:visible,nextCursor:rows.length>50?last.createdAt+':'+last._id:null}
+  }
+  async function asset(id,v,token,path){
+    let row
+    if(token){
+      const p=await c('previews').findOne({_id:token,until:{$gt:new Date(now())}})
+      if(p)row=await c('versions').findOne({_id:p.versionKey})
+    }else{row=await version(id,v);if(!row?.publishedAt)return null}
+    if(!row)return null
+    const a=await c('assets').findOne({_id:row.group+'/'+path})
+    return a?Buffer.isBuffer(a.data)?a.data:Buffer.from(a.data.value()):null
+  }
+  return {init,catalog,versions,importZip,preview,previewGet,previewAction,publish,unpublish,invite,list,asset,
+    room:async(id,actor)=>R.view(await load(id,actor,false),actor,now()),
+    accept:(id,actor)=>change(id,actor,false,R.accepted),
+    action:(id,actor,input)=>change(id,actor,false,(r,s,t)=>R.move(r,s,input,t),input)}
+}
+module.exports={makeStore,assetOrigin}

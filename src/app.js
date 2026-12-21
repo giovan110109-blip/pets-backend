@@ -6,7 +6,7 @@ const requestLogger = require('./middleware/logger')
 const requestInfo = require('./middleware/requestInfo')
 const errorHandler = require('./middleware/errorHandler')
 
-function createApp({ reader, checkReady, business = false, releases = false, publicBase = '/uploads/files' }) {
+function createApp({ reader, checkReady, business = false, releases = false, gamePlugins = false, gamePluginAssetOrigin, publicBase = '/uploads/files' }) {
   const app = new Koa()
   const router = new Router()
   app.use(requestLogger).use(requestInfo).use(errorHandler)
@@ -28,7 +28,7 @@ function createApp({ reader, checkReady, business = false, releases = false, pub
   })
   if (!business) mountPublicAssetRoutes(router, reader)
   app.use(router.routes()).use(router.allowedMethods({ throw: true, methodNotAllowed: () => new HttpError('不支持该操作', 405), notImplemented: () => new HttpError('不支持该操作', 501) }))
-  if (business) require('./routes/business').mountBusiness(app, { releases })
+  if (business) require('./routes/business').mountBusiness(app, { releases, gamePlugins, gamePluginAssetOrigin })
   return app
 }
 module.exports = { createApp }

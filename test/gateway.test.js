@@ -142,6 +142,19 @@ test('Pets gateway accepts different authorized accounts but keeps original perm
   assert.equal(pipes.at(-1).path,register)
   assert.equal((await call(9000,'GET','/api/pets/games/gomoku?peerId='+users.beta.id,bearer('a'))).body.host,'pets-backend-internal')
   assert.equal((await call(9000,'POST','/api/pets/games/draw/start',bearer('a'),{})).body.host,'pets-backend-internal')
+  const adminToken=bearer('a')
+  assert.equal((await call(19001,'GET','/api/admin/verify',adminToken)).status,404)
+  assert.equal((await call(9000,'GET','/api/pets/game-plugins/catalog',bearer('a'))).status,404)
+  assert.equal((await call(9000,'GET','/api/admin/pet-game-plugins/versions',adminToken)).status,404)
+  fakeProcess.env.PETS_GAME_PLUGINS_ENABLED='1'
+  assert.equal((await call(9000,'GET','/api/pets/game-plugins/catalog',bearer('a'))).body.host,'pets-backend-internal')
+  assert.equal((await call(9000,'POST','/api/admin/pet-game-plugins/imports',adminToken)).body.host,'pets-backend-internal')
+  const scopeHeader={'x-pets-verify-scope':'game-plugins-v1'}
+  assert.equal((await call(19001,'GET','/api/admin/verify',adminToken)).status,404)
+  assert.equal((await call(19001,'GET','/api/admin/verify',adminToken,null,scopeHeader)).status,404)
+  assert.equal((await call(19001,'GET','/api/admin/verify?other=1',adminToken)).status,404)
+  assert.equal((await call(9000,'GET','/api/admin/verify',adminToken,null,scopeHeader)).status,404)
+  delete fakeProcess.env.PETS_GAME_PLUGINS_ENABLED
   const owned='/uploads/files/pet-community-'+users.alpha.id+'-0.webp'
   assert.equal((await call(9000,'GET',owned)).body.host,'pets-backend-internal')
   assert.equal((await call(9000,'HEAD',owned)).body.host,'pets-backend-internal')

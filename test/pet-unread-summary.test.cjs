@@ -13,7 +13,7 @@ function evaluate(query,row){
   if(op==='$cond')return evaluate(evaluate(v[0],row)?v[1]:v[2],row)
   return Object.fromEntries(Object.entries(query).map(([k,x])=>[k,evaluate(x,row)]))
 }
-for (const group of [true,false]) test((group?'group':'private')+' unread aggregate distinguishes game and keeps latest real message',()=>{
+for (const group of [true,false]) test((group?'group':'private')+' unread aggregate ignores friend and game reminders and keeps latest real message',()=>{
   const mark=group?{gameId:'round'}:{gameNotice:true,gameId:'round'}
   const groupFields=fields(group)
   const rows=[
@@ -24,7 +24,7 @@ for (const group of [true,false]) test((group?'group':'private')+' unread aggreg
   const sum=rows.reduce((n,x)=>n+evaluate(groupFields.ordinaryUnreadCount.$sum,x),0)
   const latest=rows.map(x=>evaluate(groupFields.latestOrdinaryUnread.$max,x)).filter(Boolean).at(-1)
   assert.deepEqual(view({ordinaryUnreadCount:sum,latestOrdinaryUnread:latest}),
-    {ordinaryUnreadCount:2,latestOrdinaryUnread:{id:'2',at:'2'}})
+    {ordinaryUnreadCount:1,latestOrdinaryUnread:{id:'1',at:'1'}})
   assert.equal(rows.length,5) // Backward-compatible unread count remains independent.
   assert.deepEqual(view(null),{ordinaryUnreadCount:0})
 })

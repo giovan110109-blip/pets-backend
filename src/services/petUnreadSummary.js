@@ -1,10 +1,6 @@
-const ordinary = group => ({
-  $not: [{ $and: [{ $eq: ['$kind', 'reminder'] }, group
-    ? { $ne: [{ $ifNull: ['$gameId', ''] }, ''] }
-    : { $eq: ['$gameNotice', true] }] }],
-})
+const ordinary = () => ({ $ne: ['$kind', 'reminder'] })
 function fields(group) {
-  const check = ordinary(group)
+  const check = ordinary()
   return {
     ...(!group ? { interactionIds: { $addToSet: { $cond: [
       { $or: [{ $eq: ['$kind','football'] }, { $eq: ['$social.type','photo'] }] }, '$_id', null,

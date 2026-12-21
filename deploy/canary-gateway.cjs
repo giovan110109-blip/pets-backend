@@ -166,8 +166,11 @@ async function main(){
         res.once?.('finish',()=>forgetSession(bearer))
         return pipe(req,res,8998)
       }
-      if(process.env.PETS_GAME_PLUGINS_ENABLED==='1' && ['GET','POST'].includes(req.method) &&
-         /^\/api\/(?:pets\/game-plugins|admin\/pet-game-plugins)(?:\/|$)/.test(pathname))return pipe(req,res,target)
+      const pluginPlayer=process.env.PETS_GAME_PLUGINS_ENABLED==='1'
+      const pluginAdmin=process.env.PETS_GAME_PLUGIN_ADMIN_ENABLED==='1'||pluginPlayer
+      if(['GET','POST'].includes(req.method) &&
+         (pluginPlayer&&/^\/api\/pets\/game-plugins(?:\/|$)/.test(pathname)||
+          pluginAdmin&&/^\/api\/admin\/pet-game-plugins(?:\/|$)/.test(pathname)))return pipe(req,res,target)
       if(/^\/api\/pets\/(?:assets|friends|chat|quick-reminders|reminders|social|presence|games)(?:\/|$)/.test(pathname)||
          pathname==='/api/upload'&&req.headers['x-pets-public-asset']==='1')return pipe(req,res,target)
       return err(res,404,'此联调入口不代理其他产品或发版')

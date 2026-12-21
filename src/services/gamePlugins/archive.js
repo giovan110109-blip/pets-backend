@@ -4,7 +4,7 @@ const fs = require('node:fs/promises')
 const { constants } = require('node:fs')
 const { createHash, randomUUID } = require('node:crypto')
 const path = require('node:path')
-const { LIMIT, readEntry } = require('./package')
+const { LIMIT, readEntry, parsePackage } = require('./package')
 
 const DIRECTORY = '.pet-game-plugins'
 const SHA = /^[a-f0-9]{64}$/
@@ -68,16 +68,18 @@ function makeArchiveStore(directory) {
     } finally { await fs.unlink(tmp) }
   }
 
-  async function read(digest, size, name, expectedBytes) {
+  async function readArchive(digest, size, project) {
     if (openArchives >= maxOpenArchives) throw new Error('Game archive reader is busy')
     openArchives++
     try {
       await check()
-      return await readEntry(await verified(digest, size), name, expectedBytes)
+      return await project(await verified(digest, size))
     } finally { openArchives-- }
   }
 
-  return { check, put, read }
+  return { check, put,
+    read:(digest,size,name,bytes)=>readArchive(digest,size,data=>readEntry(data,name,bytes)),
+    bundle:(digest,size)=>readArchive(digest,size,data=>parsePackage(data,{forBundle:true})) }
 }
 
 module.exports = { makeArchiveStore }

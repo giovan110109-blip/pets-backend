@@ -1,7 +1,8 @@
 'use strict'
 const {randomBytes}=require('node:crypto')
 const {HttpError}=require('../../utils/response')
-const {parsePackage,idOK,versionOK,safePath}=require('./package')
+const {parsePackage,idOK,versionOK,safePath,CONTENT,PREVIEW_LIMITS}=require('./package')
+const {posix}=require('node:path')
 const {makeArchiveStore}=require('./archive')
 const R=require('./rooms')
 const {rule}=require('./rules')
@@ -15,10 +16,12 @@ function assetOrigin(value){
   return u.origin
 }
 function makeStore({db,friend,notify=async()=>{},now=Date.now,assetSite=process.env.GIOVAN_GAME_PLUGIN_ASSET_ORIGIN,
-  archiveDir=process.env.PETS_GAME_PLUGIN_ARCHIVE_DIR}){
-  const origin=assetOrigin(assetSite)
+  archiveDir=process.env.PETS_GAME_PLUGIN_ARCHIVE_DIR,runtimeEnabled=true,
+  previewTransport=runtimeEnabled?'isolated-url':'bundle'}){
+  const origin=runtimeEnabled?assetOrigin(assetSite):null
+  if(!['isolated-url','bundle'].includes(previewTransport)||(!origin&&previewTransport!=='bundle'))throw Error('Invalid game preview mode')
   const archive=makeArchiveStore(archiveDir)
-  const publicPath=(m)=>origin+'/game-plugins/v1/'+m.id+'/'+m.version+'/'
+  const publicPath=(m)=>origin?origin+'/game-plugins/v1/'+m.id+'/'+m.version+'/':null
   const c=n=>db().collection('pet_plugin_v1_'+n)
   let indexed
   async function init(){
@@ -32,12 +35,12 @@ function makeStore({db,friend,notify=async()=>{},now=Date.now,assetSite=process.
     await indexed
   }
   const version=async(id,v)=>idOK(id)&&versionOK(v)?c('versions').findOne({_id:id+'@'+v}):null
-  const metadata=(row,url=publicPath(row.manifest))=>{const m=row.manifest;return {...m,entryUrl:url+m.entry,coverUrl:url+m.cover}}
+  const metadata=(row,url=publicPath(row.manifest))=>{const m=row.manifest;return {...m,entryUrl:url?url+m.entry:null,coverUrl:url?url+m.cover:null}}
   const adminView=(row,active)=>({id:row.id,version:row.manifest.version,name:row.manifest.name,manifest:row.manifest,
     status:active===row.manifest.version?'published':row.publishedAt?'archived':'draft',digest:row.digest,
     previewed:!!row.previewedAt,createdAt:new Date(row.createdAt).toISOString()})
   async function importZip(bytes,actor){
-    const {files,digest,manifest:m}=await parsePackage(bytes),id=m.id+'@'+m.version
+    const {files,digest,manifest:m}=await parsePackage(bytes,{forBundle:previewTransport==='bundle'}),id=m.id+'@'+m.version
     if(await version(m.id,m.version))die('该游戏版本已经存在',409)
     try{await archive.put(digest,bytes)}catch{die('游戏包共享上传目录暂不可用',503)}
     const row={_id:id,id:m.id,manifest:m,digest,archiveBytes:bytes.length,
@@ -75,24 +78,41 @@ function makeStore({db,friend,notify=async()=>{},now=Date.now,assetSite=process.
     const row=await version(id,v);if(!row)die('找不到版本',404)
     await ensureArchived(row)
     const token=randomBytes(24).toString('hex'),time=now(),until=new Date(time+600000)
-    const url=origin+'/game-plugins/preview/'+token+'/'
+    const url=previewTransport==='isolated-url'?origin+'/game-plugins/preview/'+token+'/':null
     const game=metadata(row,url), r=R.newRoom(keyPreview(token),game,[actor,'preview:'+actor],time,true)
     r.previewUntil=until
-    await c('previews').insertOne({_id:token,versionKey:row._id,until,actor,roomId:r._id})
+    await c('previews').insertOne({_id:token,versionKey:row._id,until,actor,roomId:r._id,transport:previewTransport})
     await c('rooms').insertOne(r)
-    return {token,room:R.view(r,actor,time),entryUrl:game.entryUrl,expiresAt:until}
+    return {token,room:R.view(r,actor,time),entryUrl:game.entryUrl,expiresAt:until,previewTransport}
   }
   function keyPreview(token){return token.slice(0,40)}
-  async function previewGet(id,v,actor,token){
-    if(typeof token!=='string'||!/^[a-f0-9]{48}$/.test(token))die('预览已过期',404)
+  async function previewAccess(id,v,actor,token){
+    if(!idOK(id)||!versionOK(v)||typeof token!=='string'||!/^[a-f0-9]{48}$/.test(token))die('预览已过期',404)
     const p=await c('previews').findOne({_id:token,versionKey:id+'@'+v,actor,until:{$gt:new Date(now())}})
     if(!p)die('预览已过期',404)
+    return p
+  }
+  async function previewGet(id,v,actor,token){
+    const p=await previewAccess(id,v,actor,token)
     return R.view(await load(p.roomId,actor,true),actor,now())
   }
+  async function previewBundle(id,v,actor,token){
+    if(previewTransport!=='bundle')die('当前后台未开启同域网页预览',404)
+    const p=await previewAccess(id,v,actor,token)
+    if(p.transport!=='bundle')die('此预览需要重新打开',404)
+    const row=await version(id,v)
+    if(!row||!Array.isArray(row.archiveEntries))die('找不到可预览游戏包',404)
+    try{
+      const {manifest:m,files}=await archive.bundle(row.digest,row.archiveBytes)
+      if(m.id!==id||m.version!==v||m.entry!==row.manifest.entry)die('找不到可预览游戏包',404)
+      return {entry:m.entry,files:[...files].map(([path,data])=>({path,mime:CONTENT[posix.extname(path)],base64:data.toString('base64')}))}
+    }catch(error){
+      if(error instanceof HttpError&&[404,413].includes(error.status))throw error
+      die('游戏包共享上传目录或压缩包暂不可用',503)
+    }
+  }
   async function previewAction(id,v,actor,token,input){
-    if(typeof token!=='string'||!/^[a-f0-9]{48}$/.test(token))die('预览已过期',404)
-    const p=await c('previews').findOne({_id:token,versionKey:id+'@'+v,actor,until:{$gt:new Date(now())}})
-    if(!p)die('预览已过期',404)
+    const p=await previewAccess(id,v,actor,token)
     const result=await change(p.roomId,actor,true,(r,_,time)=>{
       const old = r.receipts.find(x=>x.id===String(input.actionId).toLowerCase())
       const seat=old?.seat??r.turnSeat??input.previewSeat??(r.revision%2)
@@ -211,7 +231,7 @@ function makeStore({db,friend,notify=async()=>{},now=Date.now,assetSite=process.
   async function asset(id,v,token,path){
     let row
     if(token){
-      const p=await c('previews').findOne({_id:token,until:{$gt:new Date(now())}})
+      const p=await c('previews').findOne({_id:token,transport:{$ne:'bundle'},until:{$gt:new Date(now())}})
       if(p)row=await c('versions').findOne({_id:p.versionKey})
     }else{row=await version(id,v);if(!row?.publishedAt)return null}
     if(!row)return null
@@ -219,7 +239,8 @@ function makeStore({db,friend,notify=async()=>{},now=Date.now,assetSite=process.
     const entry=row.archiveEntries.find(asset=>asset.path===path)
     return entry?archive.read(row.digest,row.archiveBytes,path,entry.bytes):null
   }
-  return {init,catalog,versions,importZip,preview,previewGet,previewAction,publish,unpublish,invite,list,asset,
+  return {init,catalog,versions,importZip,preview,previewGet,previewAction,previewBundle,publish,unpublish,invite,list,asset,
+    capabilities:{playerAvailable:runtimeEnabled,previewTransport,...(previewTransport==='bundle'?{previewLimits:PREVIEW_LIMITS}:{})},
     room:async(id,actor)=>R.view(await load(id,actor,false),actor,now()),
     accept:(id,actor)=>change(id,actor,false,R.accepted),
     action:(id,actor,input)=>change(id,actor,false,(r,s,t)=>R.move(r,s,input,t),input)}

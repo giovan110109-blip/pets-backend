@@ -9,6 +9,7 @@ const { HttpError } = require('../../utils/response')
 const LIMIT = 20 * 1024 ** 2
 const MAX_TOTAL = 60 * 1024 ** 2
 const MAX_ENTRY = 8 * 1024 ** 2
+const PREVIEW_LIMITS = Object.freeze({maxZipBytes:LIMIT,maxDecodedBytes:15*1024**2,maxFiles:250})
 const CONTENT = Object.freeze({ '.html':'text/html', '.js':'text/javascript', '.css':'text/css', '.json':'application/json',
   '.webp':'image/webp', '.png':'image/png', '.jpg':'image/jpeg', '.jpeg':'image/jpeg', '.ogg':'audio/ogg', '.mp3':'audio/mpeg', '.wav':'audio/wav' })
 const bad = (message) => { throw new HttpError(message, 400) }
@@ -34,12 +35,13 @@ async function readBytes(stream,max) {
   for await(const part of stream) {size+=part.length; if(size>max)throw new HttpError('文件超过大小限制',413); chunks.push(part)}
   return Buffer.concat(chunks,size)
 }
-async function parsePackage(bytes) {
+async function parsePackage(bytes,{forBundle=false}={}) {
   if(!Buffer.isBuffer(bytes)||!bytes.length||bytes.length>LIMIT)throw new HttpError('ZIP 为空或过大',413)
   let z
   try {
     z=await promisify(zip.fromBuffer)(bytes,{lazyEntries:true,strictFileNames:true,validateEntrySizes:true})
     if(z.entryCount>500)bad('ZIP 条目过多')
+    if(forBundle&&z.entryCount>PREVIEW_LIMITS.maxFiles)throw new HttpError('网页预览包最多 250 个条目',413)
     const files=new Map(),names=new Set(); let total=0
     await new Promise((resolve,reject)=>{
       z.on('error',reject); z.on('end',resolve); z.on('entry',ent=>{ (async()=>{
@@ -51,6 +53,7 @@ async function parsePackage(bytes) {
         if(!dir){
           if(!Object.hasOwn(CONTENT,posix.extname(path)) || ent.uncompressedSize>MAX_ENTRY ||
              (total+=ent.uncompressedSize)>MAX_TOTAL) bad('不支持的资源类型或资源过大：'+path)
+          if(forBundle&&total>PREVIEW_LIMITS.maxDecodedBytes)throw new HttpError('网页预览包解压后最多 15 MiB',413)
           const stream=await promisify(z.openReadStream.bind(z))(ent)
           const data=await readBytes(stream,Math.min(MAX_ENTRY,ent.uncompressedSize))
           if(data.length!==ent.uncompressedSize || crc32(data)!==ent.crc32)bad('ZIP 条目大小不一致')
@@ -91,4 +94,4 @@ async function readEntry(bytes,name,size){
   } finally {z.close()}
 }
 
-module.exports={LIMIT,CONTENT,safePath,idOK,versionOK,parsePackage,readEntry,readBytes,manifest}
+module.exports={LIMIT,PREVIEW_LIMITS,CONTENT,safePath,idOK,versionOK,parsePackage,readEntry,readBytes,manifest}

@@ -17,7 +17,8 @@ const care={...m,id:'grow-together',mode:'shared-care',rules:{template:'shared-c
 const action=(rev,col)=>({actionId:randomUUID(),expectedRevision:rev,type:'drop',payload:{column:col}})
 function pack(meta,more={}){
   const files={'manifest.json':JSON.stringify(meta),'index.html':'<!doctype html><p>Hello</p>','assets/cover.png':'test',...more}
-  const out=spawnSync('python3',['-c','import zipfile,io,sys,json; b=io.BytesIO(); z=zipfile.ZipFile(b,"w",zipfile.ZIP_DEFLATED); [z.writestr(k,v) for k,v in json.load(sys.stdin).items()]; z.close(); sys.stdout.buffer.write(b.getvalue())'],{input:JSON.stringify(files)})
+  const encoded=Object.fromEntries(Object.entries(files).map(([k,v])=>[k,Buffer.from(v).toString('base64')]))
+  const out=spawnSync('python3',['-c','import zipfile,io,sys,json,base64; b=io.BytesIO(); z=zipfile.ZipFile(b,"w",zipfile.ZIP_DEFLATED); [z.writestr(k,base64.b64decode(v)) for k,v in json.load(sys.stdin).items()]; z.close(); sys.stdout.buffer.write(b.getvalue())'],{input:JSON.stringify(encoded)})
   assert.equal(out.status,0,String(out.stderr));return out.stdout
 }
 test('package contract admits only known rule + mode, required files, strict resource names',async()=>{
@@ -30,6 +31,9 @@ test('package contract admits only known rule + mode, required files, strict res
   for(const name of ['.','..','.pet-game-plugins','assets//cover.png','/index.html'])
     assert.equal(safePath(name),false)
   assert.throws(()=>makeArchiveStore('/tmp/uploads'),/reserved Homepage uploads directory/)
+  const many=pack(m,Object.fromEntries(Array.from({length:248},(_,i)=>['assets/item-'+i+'.css',''])))
+  assert.equal((await parsePackage(many)).files.size,251)
+  await assert.rejects(parsePackage(many,{forBundle:true}),{status:413})
 })
 test('room projection is per player, hidden information and receipts never appear; no board/turn assumption',()=>{
   const secrets=['one','two']
@@ -222,15 +226,17 @@ test('real isolated Mongo + HTTP: import, preview, publish/rollback, invite, pri
     })
     const ap=await listen(upstream);t.after(()=>close(upstream))
     configureAuthority({PETS_AUTHORITY_ORIGIN:'http://127.0.0.1:'+ap})
-    const wire=async(opened,url=ADMIN+'/versions',bearer=token,bin)=>{
-      const r=await fetch(opened+url,{method:bin===undefined?'GET':'POST',headers:{
-        ...(bearer?{Authorization:bearer}:{}),...(bin===undefined?{}:{'Content-Type':'application/zip'}),
-      },body:bin})
+    const wire=async(opened,url=ADMIN+'/versions',bearer=token,payload)=>{
+      const binary=Buffer.isBuffer(payload)
+      const r=await fetch(opened+url,{method:payload===undefined?'GET':'POST',headers:{
+        ...(bearer?{Authorization:bearer}:{}),...(payload===undefined?{}:{'Content-Type':binary?'application/zip':'application/json'}),
+      },body:payload===undefined||binary?payload:JSON.stringify(payload)})
       const body=r.headers.get('content-type')?.includes('application/json')?await r.json():await r.text()
       return {status:r.status,headers:r.headers,body}
     }
-    const local=async enabled=>{
-      const app=createApp({business:true,gamePlugins:enabled,gamePluginAssetOrigin:assetSite,gamePluginArchiveDir:archiveDir,checkReady:async()=>{},reader:{}})
+    const local=async(enabled,adminOnly=false)=>{
+      const app=createApp({business:true,gamePlugins:enabled,gamePluginAdmin:adminOnly,
+        gamePluginAssetOrigin:enabled?assetSite:undefined,gamePluginArchiveDir:archiveDir,checkReady:async()=>{},reader:{}})
       const server=http.createServer(app.callback());const p=await listen(server);t.after(()=>close(server))
       return 'http://127.0.0.1:'+p
     }
@@ -262,6 +268,54 @@ test('real isolated Mongo + HTTP: import, preview, publish/rollback, invite, pri
     assert.equal((await wire(on)).status,403,'product-only account is not an administrator')
     await db.collection('users').updateOne({_id:actor},{$set:{petOnlyAccount:false,status:'disabled'}})
     assert.equal((await wire(on)).status,403,'disabled local authority record fails closed')
+    await db.collection('users').updateOne({_id:actor},{$set:{status:'active'}})
+    const board=await local(false,true)
+    const capability=(await wire(board)).body.data
+    assert.equal(capability.playerAvailable,false)
+    assert.equal(capability.previewTransport,'bundle')
+    assert.deepEqual(capability.previewLimits,{maxZipBytes:20*1024**2,maxDecodedBytes:15*1024**2,maxFiles:250})
+    assert.equal((await wire(board,PLAYER+'/catalog?hostApi=1')).status,404,'player routes not mounted')
+    const source=await parsePackage(inputs[chess.id]||pack(chess))
+    const newGame={...source.manifest,version:'1.0.9'}
+    source.files.delete('manifest.json')
+    const realZip=pack(newGame,Object.fromEntries(source.files))
+    const uploaded=await wire(board,ADMIN+'/imports',token,realZip)
+    assert.equal(uploaded.status,200)
+    const gamePath=ADMIN+'/'+newGame.id+'/1.0.9'
+    const startPreview=async()=>(await wire(board,gamePath+'/preview',token,{})).body.data.preview
+    const p=await startPreview()
+    assert.equal(p.previewTransport,'bundle');assert.equal(p.entryUrl,null)
+    const bundlePath=gamePath+'/preview/'+p.token+'/bundle'
+    assert.equal((await wire(on,bundlePath)).status,404)
+    assert.equal((await wire(board,bundlePath,null)).status,401)
+    assert.equal((await wire(board,bundlePath,otherToken)).status,403)
+    sessionStatus=403
+    assert.equal((await wire(board,bundlePath)).status,403,'product checked on each bundle read');sessionStatus=200
+    assert.equal((await wire(board,bundlePath.replace('/1.0.9/','/1.0.0/'))).status,404)
+    await db.collection('pet_plugin_v1_previews').updateOne({_id:p.token},{$set:{actor:b}})
+    assert.equal((await wire(board,bundlePath)).status,404,'token never authorizes another user')
+    await db.collection('pet_plugin_v1_previews').updateOne({_id:p.token},{$set:{actor:a}})
+    const data=await wire(board,bundlePath)
+    assert.equal(data.status,200);assert.match(data.headers.get('content-type'),/^application\/json/)
+    assert.equal(data.headers.get('cache-control'),'private, no-store')
+    assert.equal(data.headers.get('x-content-type-options'),'nosniff')
+    assert.match(data.headers.get('content-disposition'),/^attachment/)
+    assert.match(data.headers.get('content-security-policy'),/frame-ancestors 'none'/)
+    assert.equal(data.body.data.entry,newGame.entry)
+    assert.deepEqual(Buffer.from(data.body.data.files.find(x=>x.path===newGame.entry).base64,'base64'),source.files.get(newGame.entry))
+    assert.equal(await store.asset(newGame.id,newGame.version,p.token,newGame.entry),null,'bundle preview token not exposed on an asset origin')
+    let playing=p.room
+    for(const col of [0,1,0,1,0,1,0]){
+      const moved=await wire(board,gamePath+'/preview/'+p.token+'/actions',token,action(playing.revision,col))
+      assert.equal(moved.status,200);playing=moved.body.data.room
+    }
+    assert.deepEqual(playing.result,{winnerSeat:0,reason:'line'})
+    assert.equal((await wire(board,gamePath+'/publish',token,{})).status,200)
+    assert.equal((await wire(board)).body.data.playerAvailable,false)
+    assert.equal((await wire(board,PLAYER+'/catalog?hostApi=1')).status,404)
+    assert.equal((await wire(board,ADMIN+'/'+newGame.id+'/unpublish',token,{})).status,200)
+    await db.collection('pet_plugin_v1_previews').updateOne({_id:p.token},{$set:{until:new Date(0)}})
+    assert.equal((await wire(board,bundlePath)).status,404,'expired preview is rejected')
     assert.equal(otherAuthorityCalls,0,'no second login or separate admin verify path')
   })
 })

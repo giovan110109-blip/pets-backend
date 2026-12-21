@@ -17,8 +17,9 @@ async function start(env = process.env) {
   const business = env.PETS_BUSINESS_ENABLED === '1'
   const releases = env.PETS_RELEASES_ENABLED === '1'
   const gamePlugins = business && env.PETS_GAME_PLUGINS_ENABLED === '1'
+  const gamePluginAdmin = business && env.PETS_GAME_PLUGIN_ADMIN_ENABLED === '1'
   const gamePluginArchiveDir = env.PETS_GAME_PLUGIN_ARCHIVE_DIR
-  const pluginArchive = gamePlugins ? require('./services/gamePlugins/archive').makeArchiveStore(gamePluginArchiveDir) : null
+  const pluginArchive = gamePlugins || gamePluginAdmin ? require('./services/gamePlugins/archive').makeArchiveStore(gamePluginArchiveDir) : null
   if (releases && (!business || !env.PET_RELEASES_DIR || !isAbsolute(env.PET_RELEASES_DIR))) {
     throw new Error('release mode requires explicit shared release directory and business mode')
   }
@@ -42,7 +43,7 @@ async function start(env = process.env) {
     await checkReady()
     const reader = makeAssetReader({ model: require('./models/petPublicAsset'), dir, publicPath: (file) => publicBase + '/' + file, sharp })
     const server = await new Promise((resolve, reject) => {
-      const instance = createApp({ reader, checkReady, business, releases, gamePlugins, gamePluginAssetOrigin:env.GIOVAN_GAME_PLUGIN_ASSET_ORIGIN, gamePluginArchiveDir, publicBase }).listen(port, host)
+      const instance = createApp({ reader, checkReady, business, releases, gamePlugins, gamePluginAdmin, gamePluginAssetOrigin:env.GIOVAN_GAME_PLUGIN_ASSET_ORIGIN, gamePluginArchiveDir, publicBase }).listen(port, host)
       instance.once('listening', () => resolve(instance)).once('error', reject)
     })
     const stopPush = business ? require('./services/petChatWebSocket').startPetChatWebSocket(server) : () => {}

@@ -155,6 +155,11 @@ test('Pets gateway accepts different authorized accounts but keeps original perm
   assert.equal((await call(19001,'GET','/api/admin/verify?other=1',adminToken)).status,404)
   assert.equal((await call(9000,'GET','/api/admin/verify',adminToken,null,scopeHeader)).status,404)
   delete fakeProcess.env.PETS_GAME_PLUGINS_ENABLED
+  fakeProcess.env.PETS_GAME_PLUGIN_ADMIN_ENABLED='1'
+  assert.equal((await call(9000,'GET','/api/pets/game-plugins/catalog',bearer('a'))).status,404)
+  assert.equal((await call(9000,'GET','/api/admin/pet-game-plugins/test-game/1.0.0/preview/'+('a'.repeat(48))+'/bundle',adminToken)).body.host,'pets-backend-internal')
+  assert.equal((await call(9000,'GET','/api/admin/users',adminToken)).status,404)
+  delete fakeProcess.env.PETS_GAME_PLUGIN_ADMIN_ENABLED
   const owned='/uploads/files/pet-community-'+users.alpha.id+'-0.webp'
   assert.equal((await call(9000,'GET',owned)).body.host,'pets-backend-internal')
   assert.equal((await call(9000,'HEAD',owned)).body.host,'pets-backend-internal')

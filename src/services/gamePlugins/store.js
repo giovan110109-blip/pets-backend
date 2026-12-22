@@ -181,7 +181,6 @@ function makeStore({db,friend,notify=async()=>{},now=Date.now,assetSite=process.
   async function publish(id,v,actor){
     const row=await version(id,v)
     if(!row)die('找不到版本',404)
-    if(!row.previewedAt)die('请先完成一次预览对局',409)
     await ensureArchived(row)
     const t=now()
     // Mark assets readable before switching the live pointer; active rooms can still read old versions.

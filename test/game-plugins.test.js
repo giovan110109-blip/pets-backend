@@ -105,7 +105,7 @@ test('real isolated Mongo + HTTP: import, preview, publish/rollback, invite, pri
     assert.deepEqual(await fs.readFile(stored),bytes,'exact upload in original Homepage volume')
     assert.equal(await store.asset(meta.id,meta.version,null,meta.entry),null,'draft resources are private')
     await call(gameWire(meta.id,meta.version),a,undefined,404)
-    await call(base+'/publish',admin,{},409)
+    assert.equal((await call(base+'/publish',admin,{})).version.status,'published')
     const {preview}=await call(base+'/preview',admin,{});assert.equal(preview.room.selfSeat,0)
     const previewURL=base+'/preview/'+preview.token
     const previewBytes=preview.previewTransport==='bundle'
@@ -440,4 +440,83 @@ test('runtime cover reads only the active authenticated raster entry',async t=>{
   }
   await upload(Buffer.from('<svg>invalid</svg>'))
   assert.equal((await get()).status,404)
+})
+
+const farm={...m,id:'farm-demo',mode:'cooperative',rules:{template:'resources@1',config:{
+  resources:{grain:{scope:'shared',initial:1,max:4},bread:{scope:'personal',initial:0,max:1}},
+  actions:{harvest:{changes:{grain:2},cooldownSeconds:5},bake:{changes:{grain:-2,bread:1},cooldownSeconds:0}}
+}}}
+
+test('resource package validates references, limits, names and mode',async()=>{
+  assert.deepEqual((await parsePackage(pack(farm))).manifest,farm)
+  for(const patch of [
+    c=>c.resources.grain.scope='global',c=>c.resources.grain.max=0,
+    c=>c.actions.harvest.changes.unknown=1,c=>c.actions.harvest.changes.grain=0,
+    c=>c.actions.bake.cooldownSeconds=-1,c=>c.actions.constructor=c.actions.bake,
+    c=>c.actions.bake.script='run',c=>c.actions={}
+  ]){
+    const bad=structuredClone(farm)
+    patch(bad.rules.config)
+    assert.throws(()=>manifest(bad),{status:400})
+  }
+  assert.throws(()=>manifest({...farm,mode:'turn-based'}),{status:400})
+})
+
+test('resource world validates atomic costs, private inventories, retries, cooldowns and preview',()=>{
+  const engine=roomEngine(),adapter=require('../src/services/gamePlugins/rules').rule('resources@1')
+  const players=['a','b']
+  let r=engine.accepted(engine.newRoom('farm',{...farm,entryUrl:null},players,0),1,1)
+  const input=(type,payload={})=>({type,payload,expectedRevision:r.revision,actionId:randomUUID()})
+  const view=seat=>engine.view(r,players[seat],100).gameState
+  assert.throws(()=>engine.move(r,0,input('bake'),10),{status:409})
+  for(const bad of [input('harvest',{grain:99}),input('toString'),input('cheat')])
+    assert.throws(()=>engine.move(r,0,bad,10),{status:400})
+  const harvest=input('harvest'),stale=input('bake')
+  r=engine.move(r,0,harvest,100)
+  assert.equal(engine.move(r,0,harvest,120),r)
+  assert.throws(()=>engine.move(r,1,stale,150),{status:409})
+  assert.equal(adapter.previewReady(r),false)
+  assert.deepEqual(view(1),{shared:{grain:3},personal:{bread:0},readyAt:{}})
+  r=engine.move(r,1,input('bake'),200)
+  assert.equal(adapter.previewReady(r),true)
+  assert.throws(()=>engine.move(r,0,input('harvest'),5099),{status:409})
+  r=engine.move(r,1,input('harvest'),300)
+  assert.throws(()=>engine.move(r,1,input('bake'),400),{status:409})
+  assert.equal(view(0).shared.grain,3)
+  assert.equal(view(0).personal.bread,0)
+  assert.equal(view(1).personal.bread,1)
+  r=engine.move(r,0,input('bake'),500)
+  r=engine.move(r,0,input('harvest'),5100)
+  assert.deepEqual(engine.expire(JSON.parse(JSON.stringify(r)),99999999),r)
+  let preview=engine.newRoom('preview',farm,players,0,true)
+  for(const type of ['harvest','bake']){
+    const v=engine.view(preview,'a',0)
+    preview=engine.move(preview,v.selfSeat,{...input(type),expectedRevision:v.revision},0)
+  }
+  assert.equal(adapter.previewReady(preview),true)
+})
+
+test('publish without preview still requires a readable archived entry',async t=>{
+  const temp=await fs.mkdtemp(path.join(os.tmpdir(),'publish-'))
+  t.after(()=>fs.rm(temp,{recursive:true,force:true}))
+  const archiveDir=path.join(temp,'.pet-game-plugins')
+  await fs.mkdir(archiveDir)
+  const zip=pack(m),{digest,files}=await parsePackage(zip)
+  const row={id:m.id,manifest:m,createdAt:1,digest,archiveBytes:zip.length,
+    archiveEntries:[{path:m.entry,bytes:files.get(m.entry).length}]}
+  const updates=[]
+  const db=()=>({collection:name=>({
+    findOne:async()=>row,
+    updateOne:async(query,update)=>updates.push({name,query,update})
+  })})
+  const store=makeStore({db,archiveDir,assetSite:''})
+  const publish=()=>store.publish(m.id,m.version,'admin')
+  await assert.rejects(publish(),{status:503})
+  assert.equal(updates.length,0)
+  await makeArchiveStore(archiveDir).put(digest,zip)
+  const result=await publish()
+  assert.equal(result.status,'published')
+  assert.equal(result.previewed,false)
+  assert.equal(updates[1].name,'pet_plugin_v1_catalog')
+  assert.equal(updates[1].update.$set.version,m.version)
 })

@@ -38,4 +38,4 @@ const connectN={
     return {state:{board},status:'active',result:null,turnSeat:1-seat,deadlineAt:now+turnSeconds*1000}
   }
 }
-module.exports={registry,rule:registry([connectN,require('./sharedCare')]),connectN}
+module.exports={registry,rule:registry([connectN,require('./sharedCare'),require('./resources')]),connectN}

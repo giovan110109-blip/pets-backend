@@ -19,11 +19,37 @@ function createRouter({store,user=getSessionUser,admin=getGamePluginAdmin,assetS
   const p=auth(user),a=auth(admin)
   const storage=async(ctx,next)=>{await store.checkAdminStorage();await next()}
   const adminOnly=[a,permission,storage]
+  const deliverBundle=read=>async ctx=>{
+    if(sendingBundle)throw new HttpError('正在读取另一个游戏包，请稍后重试',429)
+    sendingBundle=true
+    let workFinished=false,responseFinished=ctx.res.destroyed
+    const release=()=>{
+      if(!workFinished||!responseFinished)return
+      ctx.res.off('finish',end);ctx.res.off('close',end);sendingBundle=false
+    }
+    const end=()=>{responseFinished=true;release()}
+    ctx.res.once('finish',end);ctx.res.once('close',end)
+    try{
+      const data=await read(ctx.params,String(ctx.state.user._id))
+      ctx.set('X-Content-Type-Options','nosniff')
+      ctx.set('Content-Security-Policy',"default-src 'none'; sandbox; frame-ancestors 'none'")
+      ctx.set('Content-Disposition','attachment; filename="game-bundle.json"')
+      ctx.type='application/json'
+      ctx.body=Response.success(data)
+    }catch(error){responseFinished=true;throw error}
+    finally{workFinished=true;release()}
+  }
   if(players){
-    router.get(PLAYER+'/catalog',p,wrap(async(ctx,u)=>{
+    router.get(PLAYER+'/catalog',p,async ctx=>{
       if(ctx.query.hostApi!=='1')throw new HttpError('不支持的插件 API 版本',400)
-      return {games:await store.catalog(u)}
-    }))
+      if(ctx.query.browse!==undefined&&ctx.query.browse!=='1')throw new HttpError('无效的游戏浏览模式',400)
+      const register=ctx.query.browse!=='1'
+      if(register)await store.init()
+      const games=await store.catalog(String(ctx.state.user._id),register)
+      ctx.body=Response.success({games,assetTransport:store.assetTransport})
+    })
+    router.get(PLAYER+'/games/:id/:version/bundle',p,deliverBundle(({id,version})=>store.gameBundle(id,version)))
+    router.get(PLAYER+'/rooms/:id/bundle',p,deliverBundle(({id},actor)=>store.roomBundle(id,actor)))
     router.post(PLAYER+'/invites',p,wrap(async(_,u,b)=>({room:await store.invite(u,b)})))
     router.post(PLAYER+'/invites/:id/accept',p,wrap(async(ctx,u)=>({room:await store.accept(ctx.params.id,u)})))
     router.get(PLAYER+'/rooms/:id',p,wrap(async(ctx,u)=>({room:await store.room(ctx.params.id,u)})))
@@ -40,27 +66,7 @@ function createRouter({store,user=getSessionUser,admin=getGamePluginAdmin,assetS
   }))
   router.post(ADMIN+'/:id/:version/preview',...adminOnly,wrap(async(ctx,u)=>({preview:await store.preview(ctx.params.id,ctx.params.version,u)})))
   router.get(ADMIN+'/:id/:version/preview/:token',...adminOnly,wrap(async(ctx,u)=>({room:await store.previewGet(ctx.params.id,ctx.params.version,u,ctx.params.token)})))
-  router.get(ADMIN+'/:id/:version/preview/:token/bundle',...adminOnly,async ctx=>{
-    if(sendingBundle)throw new HttpError('正在读取另一个预览，请稍后重试',429)
-    sendingBundle=true
-    let workFinished=false,responseFinished=ctx.res.destroyed
-    const release=()=>{
-      if(!workFinished||!responseFinished)return
-      ctx.res.off('finish',end);ctx.res.off('close',end);sendingBundle=false
-    }
-    const end=()=>{responseFinished=true;release()}
-    ctx.res.once('finish',end);ctx.res.once('close',end)
-    try{
-      const {id,version,token}=ctx.params
-      const data=await store.previewBundle(id,version,String(ctx.state.user._id),token)
-      ctx.set('X-Content-Type-Options','nosniff')
-      ctx.set('Content-Security-Policy',"default-src 'none'; sandbox; frame-ancestors 'none'")
-      ctx.set('Content-Disposition','attachment; filename="preview-bundle.json"')
-      ctx.type='application/json'
-      ctx.body=Response.success(data)
-    }catch(error){responseFinished=true;throw error}
-    finally{workFinished=true;release()}
-  })
+  router.get(ADMIN+'/:id/:version/preview/:token/bundle',...adminOnly,deliverBundle(({id,version,token},actor)=>store.previewBundle(id,version,actor,token)))
   router.post(ADMIN+'/:id/:version/preview/:token/actions',...adminOnly,wrap(async(ctx,u,b)=>({room:await store.previewAction(ctx.params.id,ctx.params.version,u,ctx.params.token,b)})))
   router.post(ADMIN+'/:id/:version/publish',...adminOnly,wrap(async(ctx,u)=>({version:await store.publish(ctx.params.id,ctx.params.version,u)})))
   router.post(ADMIN+'/:id/unpublish',...adminOnly,wrap(async(ctx,u)=>store.unpublish(ctx.params.id,u)))

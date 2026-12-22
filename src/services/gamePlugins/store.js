@@ -17,8 +17,9 @@ function assetOrigin(value){
 }
 function makeStore({db,friend,notify=async()=>{},now=Date.now,assetSite=process.env.GIOVAN_GAME_PLUGIN_ASSET_ORIGIN,
   archiveDir=process.env.PETS_GAME_PLUGIN_ARCHIVE_DIR,runtimeEnabled=true,
-  previewTransport=runtimeEnabled?'isolated-url':'bundle'}){
-  const origin=runtimeEnabled?assetOrigin(assetSite):null
+  previewTransport=runtimeEnabled&&assetSite?'isolated-url':'bundle'}){
+  const origin=runtimeEnabled&&assetSite?assetOrigin(assetSite):null
+  const assetTransport=origin?'isolated-url':'bundle'
   if(!['isolated-url','bundle'].includes(previewTransport)||(!origin&&previewTransport!=='bundle'))throw Error('Invalid game preview mode')
   let archive
   try{archive=makeArchiveStore(archiveDir)}catch(error){if(runtimeEnabled)throw error}
@@ -42,7 +43,14 @@ function makeStore({db,friend,notify=async()=>{},now=Date.now,assetSite=process.
     await indexed
   }
   const version=async(id,v)=>idOK(id)&&versionOK(v)?c('versions').findOne({_id:id+'@'+v}):null
-  const metadata=(row,url=publicPath(row.manifest))=>{const m=row.manifest;return {...m,entryUrl:url?url+m.entry:null,coverUrl:url?url+m.cover:null}}
+  const metadata=(row,url=publicPath(row.manifest))=>{const m=row.manifest;return {...m,assetTransport:url?'isolated-url':'bundle',entryUrl:url?url+m.entry:null,coverUrl:url?url+m.cover:null}}
+  const roomView=(row,actor,time)=>{
+    const view=R.view(row,actor,time)
+    if(row.preview)return view
+    // Existing rooms keep their chosen game version when transport changes.
+    const isolated=origin&&typeof view.entryUrl==='string'&&view.entryUrl.startsWith(origin+'/game-plugins/v1/'+row.gameId+'/'+row.gameVersion+'/')
+    return {...view,assetTransport:isolated?'isolated-url':'bundle',entryUrl:isolated?view.entryUrl:null}
+  }
   const adminView=(row,active)=>({id:row.id,version:row.manifest.version,name:row.manifest.name,manifest:row.manifest,
     status:active===row.manifest.version?'published':row.publishedAt?'archived':'draft',digest:row.digest,
     previewed:!!row.previewedAt,createdAt:new Date(row.createdAt).toISOString()})
@@ -60,9 +68,11 @@ function makeStore({db,friend,notify=async()=>{},now=Date.now,assetSite=process.
       if(e.code===11000)die('该游戏版本已经存在',409);throw e
     }
   }
-  async function catalog(actor){
-    const time=now(), until=new Date(time+7*86400000)
-    await c('players').updateOne({_id:actor},{$set:{until}},{upsert:true})
+  async function catalog(actor,register=true){
+    if(register){
+      const until=new Date(now()+7*86400000)
+      await c('players').updateOne({_id:actor},{$set:{until}},{upsert:true})
+    }
     const pointers=await c('catalog').find({enabled:true}).sort({_id:1}).limit(500).toArray()
     const list=await c('versions').find({_id:{$in:pointers.map(p=>p._id+'@'+p.version)}}).toArray()
     return list.map(row=>metadata(row)).sort((a,b)=>a.name.localeCompare(b.name))
@@ -108,6 +118,9 @@ function makeStore({db,friend,notify=async()=>{},now=Date.now,assetSite=process.
     const p=await previewAccess(id,v,actor,token)
     if(p.transport!=='bundle')die('此预览需要重新打开',404)
     const row=await version(id,v)
+    return exportBundle(row,id,v)
+  }
+  async function exportBundle(row,id,v){
     if(!row||!Array.isArray(row.archiveEntries))die('找不到可预览游戏包',404)
     try{
       const {manifest:m,files}=await archive.bundle(row.digest,row.archiveBytes)
@@ -117,6 +130,21 @@ function makeStore({db,friend,notify=async()=>{},now=Date.now,assetSite=process.
       if(error instanceof HttpError&&[404,413].includes(error.status))throw error
       die('游戏包共享上传目录或压缩包暂不可用',503)
     }
+  }
+  async function gameBundle(id,v){
+    if(!runtimeEnabled||!idOK(id)||!versionOK(v))die('找不到已发布游戏包',404)
+    const pointer=await c('catalog').findOne({_id:id,version:v,enabled:true})
+    const row=pointer&&await version(id,v)
+    if(!row?.publishedAt)die('找不到已发布游戏包',404)
+    return exportBundle(row,id,v)
+  }
+  async function roomBundle(id,actor){
+    if(!runtimeEnabled)die('找不到已发布游戏包',404)
+    // A GET for bytes may check membership, but must not expire/write the room.
+    const room=await scopedRoom(id,actor,false)
+    const row=await version(room.gameId,room.gameVersion)
+    if(!row?.publishedAt)die('找不到已发布游戏包',404)
+    return exportBundle(row,room.gameId,room.gameVersion)
   }
   async function previewAction(id,v,actor,token,input){
     const p=await previewAccess(id,v,actor,token)
@@ -160,7 +188,7 @@ function makeStore({db,friend,notify=async()=>{},now=Date.now,assetSite=process.
     let _id=R.key(actor,requestId)
     const replay=async(row)=>{
       if(!row.players.includes(actor)||!row.players.includes(peerId)||row.gameId!==gameId)die('邀请编号已被使用',409)
-      return R.view(await current(row),actor,now())
+      return roomView(await current(row),actor,now())
     }
     const exists=await c('rooms').findOne({_id});if(exists)return replay(exists)
     if(!await c('players').findOne({_id:peerId,until:{$gt:new Date(now())}}))die('好友尚未启用扩展游戏',409)
@@ -173,7 +201,7 @@ function makeStore({db,friend,notify=async()=>{},now=Date.now,assetSite=process.
     const time=now(),r=R.newRoom(_id,metadata(row),[actor,peerId],time)
     if(await c('rooms').countDocuments({players:actor,preview:false,createdAt:{$gte:time-60000}},{limit:30})>=30)die('请稍后再发邀请',429)
     try{await c('rooms').insertOne(r)}catch(e){if(e.code!==11000)throw e;return replay(await c('rooms').findOne({_id}))}
-    await announce(r,actor);return R.view(r,actor,time)
+    await announce(r,actor);return roomView(r,actor,time)
   }
   async function current(r){
     for(let n=0;n<4;n++){
@@ -184,13 +212,14 @@ function makeStore({db,friend,notify=async()=>{},now=Date.now,assetSite=process.
     }
     die('对局正在同步',409)
   }
-  async function load(id,actor,preview){
+  async function scopedRoom(id,actor,preview){
     if(!roomId(id))die('没有这场对局',404)
     const r=await c('rooms').findOne({_id:id,players:actor,preview})
     if(!r|| (preview && (r.players[0]!==actor||r.previewUntil<=new Date(now()))))die('没有这场对局',404)
     if(!preview)await authorise(actor,r.players[1-r.players.indexOf(actor)])
-    return current(r)
+    return r
   }
+  const load=async(id,actor,preview)=>current(await scopedRoom(id,actor,preview))
   async function change(id,actor,preview,apply,input){
     let r=await load(id,actor,preview)
     for(let i=0;i<4;i++){
@@ -206,16 +235,16 @@ function makeStore({db,friend,notify=async()=>{},now=Date.now,assetSite=process.
       }
       if(input && r.hasArchivedReceipts && R.uuid(input.actionId)){
         const prior=await c('receipts').findOne({_id:id+':'+seat+':'+input.actionId.toLowerCase()})
-        if(prior){const ref={...r,receipts:[prior]};R.move(ref,seat,input,t);return R.view(r,actor,t)}
+        if(prior){const ref={...r,receipts:[prior]};R.move(ref,seat,input,t);return roomView(r,actor,t)}
       }
       let next
-      try{next=apply(r,seat,t)}catch(e){if(e.status===409)e.details={room:R.view(r,actor,t)};throw e}
-      if(next===r)return R.view(r,actor,t)
+      try{next=apply(r,seat,t)}catch(e){if(e.status===409)e.details={room:roomView(r,actor,t)};throw e}
+      if(next===r)return roomView(r,actor,t)
       const result=await c('rooms').replaceOne({_id:r._id,revision:r.revision},next)
-      if(result.matchedCount){await announce(next,actor);return R.view(next,actor,t)}
+      if(result.matchedCount){await announce(next,actor);return roomView(next,actor,t)}
       r=await load(id,actor,preview)
     }
-    throw new HttpError('对局已更新',409,{room:R.view(r,actor,now())})
+    throw new HttpError('对局已更新',409,{room:roomView(r,actor,now())})
   }
   async function list(actor,peer,history,cursor){
     if(peer)await authorise(actor,peer)
@@ -231,7 +260,7 @@ function makeStore({db,friend,notify=async()=>{},now=Date.now,assetSite=process.
     for(const row of rows.slice(0,50)){
       const other=row.players[1-row.players.indexOf(actor)]
       if(!peer&&!peers.has(other))peers.set(other,await friend(actor,other))
-      if(peer||peers.get(other))visible.push(R.view(await current(row),actor,now()))
+      if(peer||peers.get(other))visible.push(roomView(await current(row),actor,now()))
     }
     const last=rows[49];return {rooms:visible,nextCursor:rows.length>50?last.createdAt+':'+last._id:null}
   }
@@ -246,9 +275,9 @@ function makeStore({db,friend,notify=async()=>{},now=Date.now,assetSite=process.
     const entry=row.archiveEntries.find(asset=>asset.path===path)
     return entry?archive.read(row.digest,row.archiveBytes,path,entry.bytes):null
   }
-  return {init,checkAdminStorage,catalog,versions,importZip,preview,previewGet,previewAction,previewBundle,publish,unpublish,invite,list,asset,
+  return {init,checkAdminStorage,catalog,versions,importZip,preview,previewGet,previewAction,previewBundle,gameBundle,roomBundle,publish,unpublish,invite,list,asset,assetTransport,
     capabilities:{playerAvailable:runtimeEnabled,previewTransport,...(previewTransport==='bundle'?{previewLimits:PREVIEW_LIMITS}:{})},
-    room:async(id,actor)=>R.view(await load(id,actor,false),actor,now()),
+    room:async(id,actor)=>roomView(await load(id,actor,false),actor,now()),
     accept:(id,actor)=>change(id,actor,false,R.accepted),
     action:(id,actor,input)=>change(id,actor,false,(r,s,t)=>R.move(r,s,input,t),input)}
 }

@@ -21,8 +21,8 @@
 Homepage 的 `/uploads` 代理沿用 koa-static 的隐藏路径拒绝，保留目录无需改 Homepage；部署前须确认没有额外直出的 proxy/alias 并逐条验证普通旧文件仍 200、保留 ZIP GET/HEAD 均 404，不能仅依靠哈希文件名保密。静态资源读取器只按有效预览或曾发布的版本查元数据，验证原 ZIP 大小及内容哈希，只解压指定的登记条目。当前生产插件未启用，没有生产包需要迁移。仅有解压字节而无原包的旧隔离测试草稿不自动迁移；可用原包更换版本号再导入。不得在管理界面或失败重试自动删除原包，因为历史已发布版本仍可能引用。
 
 ## 上线前置（此处是说明，不是自动发布）
-1. 业务后端和既有入口新代码默认 PETS_GAME_PLUGINS_ENABLED=0，不注册扩展接口；启用必须显式设置 1。宿主/管理台也要单独打开对应入口。canary 配置只透传此开关和新的资产来源，默认值均不启用。旧接口、旧消息模型/格式、旧数据库表无回填操作。
-2. 准备管理员可控、与主站和登录域**不同可注册域**的 HTTPS 静态资源来源，客户端、后台构建和资源服务/业务后端配置同一个 `GIOVAN_GAME_PLUGIN_ASSET_ORIGIN`。不接受 giovan.cn 子域、带路径、用户信息、查询和非 HTTPS。请勿使用有登录 cookie 的域，不要给静态代理转发 Cookie/Authorization，不返回 Set-Cookie；首选仅映射 /game-plugins/。未配置时不得启用，不要用当前 API 源兜底。
+1. 玩家 API 仍默认 `PETS_GAME_PLUGINS_ENABLED=0`，不会注册玩家扩展接口；用隔离开发环境验收时才显式设置 1，并使用现有业务/测试身份与归档挂载。管理始终由已有桌宠后台权限和挂载保护，不受此玩家开关影响。旧消息模型/格式、旧数据库表无回填操作。
+2. 如需独立 HTTPS 静态托管，使用与主站不同的可注册域并配置 `GIOVAN_GAME_PLUGIN_ASSET_ORIGIN`；不接受 giovan.cn 子域、带路径、用户信息、查询和非 HTTPS。不要向静态代理转发 Cookie/Authorization，静态服务不能返回 Set-Cookie。未配置该来源时，已开启玩家功能的后端明确返回 `assetTransport: "bundle"`，使用仅限已授权桌宠用户的惰性 JSON 附件，而不是在 API 域上直接运行 HTML/JS。档案资源读取支持当前上架版 `GET /api/pets/game-plugins/games/:id/:version/bundle` 和仅当前好友参与者可读的对局锁定版 `GET /api/pets/game-plugins/rooms/:id/bundle`；不会向播放器交出登录令牌或管理员预览令牌。与后台惰性包相同，限 15 MiB 解码、250 条目；宿主应使用不带 same-origin 权限的隔离渲染。仅浏览目录可用 `GET /api/pets/game-plugins/catalog?hostApi=1&browse=1`，不登记可收邀请能力。
 3. 独立进程 `node src/services/gamePlugins/staticServer.js`，仅监听回环的 `PETS_GAME_PLUGIN_ASSET_PORT`，要求 `PETS_GAME_PLUGIN_ASSET_MONGO_URI` 的账号只读 `pet_plugin_v1_versions` 与 `pet_plugin_v1_previews`、并只读挂载现有 uploads 保留目录；专用 TLS 代理保留专用 Host；后台预览还需配置确切 HTTPS 的 `PETS_GAME_PLUGIN_ADMIN_ORIGIN`。不要在登录站点挂载此资源处理程序。它只接受 GET/HEAD，资源有 nosniff、无外部连接的 CSP、无凭据跨域读取，绝不提供业务 API。双端宿主也必须维持无原生权限的隔离 iframe。预览令牌不进访问日志；外部代理也需关闭/遮蔽预览路径的访问日志。
 4. 业务写入须只增加 pet_plugin_v1_* 版本、目录、房间等集合及索引权限，文件写入限现有 uploads 保留目录。实际开关前，分别用预发两台真机和两名测试用户验证好友邀请、长期养树、完整对战、升级回滚，另测 0.2.29 两个内置游戏。未满足不要启用，未配置独立域也不要尝试向所有客户端分发。
 5. 紧急停用可同时关闭宿主、API/Gateway 开关并撤掉专用静态入口；本版普通下架不等于安全封禁，**没有单个版本紧急撤销功能**。没有外部资源服务可用性探针：发布审批仍需实际预览加载成功；服务端规则预览通过不能取代浏览器隔离/真机验收。

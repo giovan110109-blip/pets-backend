@@ -385,3 +385,59 @@ test('player flag independent of protected admin; health/Gomoku/Draw start witho
       assert.equal((await fetch(base+path)).status,401)
   }
 })
+
+test('runtime cover reads only the active authenticated raster entry',async t=>{
+  const temp=await fs.mkdtemp(path.join(os.tmpdir(),'cover-'))
+  const archiveDir=path.join(temp,'.pet-game-plugins')
+  await fs.mkdir(archiveDir)
+  t.after(()=>fs.rm(temp,{recursive:true,force:true}))
+  let row,enabled=true
+  const db=()=>({collection:name=>({findOne:q=>name.endsWith('_catalog')
+    ?enabled&&q.enabled&&q._id===m.id&&q.version===m.version
+    :q._id===m.id+'@'+m.version&&row})})
+  const store=makeStore({db,archiveDir,assetSite:''})
+  const route=createRouter({store,user:async auth=>{
+    if(auth!=='Bearer fixture')throw new HttpError('auth',401)
+    return {_id:'fixture'}
+  }}).routes()
+  async function get(version=m.version,authorization='Bearer fixture'){
+    const {IncomingMessage,ServerResponse}=require('node:http')
+    const req=new IncomingMessage(new net.Socket())
+    req.method='GET'
+    req.url=PLAYER+'/games/'+m.id+'/'+version+'/cover'
+    req.headers.authorization=authorization
+    const ctx=new Koa().createContext(req,new ServerResponse(req))
+    try{await route(ctx,async()=>{})}catch(e){if(!e.status)throw e;ctx.status=e.status}
+    return ctx
+  }
+  async function upload(bytes,cover=m.cover){
+    const manifest={...m,cover}
+    const zip=pack(manifest,{[cover]:bytes})
+    const {digest}=await parsePackage(zip)
+    await makeArchiveStore(archiveDir).put(digest,zip)
+    row={manifest,digest,archiveBytes:zip.length,publishedAt:1,archiveEntries:[{path:cover,bytes:bytes.length}]}
+  }
+  assert.equal((await get(m.version,'')).status,401)
+  for(const [ext,hex,mime] of [['jpg','ffd8ff','jpeg'],['jpeg','ffd8ff','jpeg'],['webp','524946460000000057454250','webp'],['png','89504e470d0a1a0a','png']]){
+    const bytes=Buffer.concat([Buffer.from(hex,'hex'),Buffer.alloc(12)])
+    await upload(bytes,'assets/art.'+ext)
+    const res=await get()
+    assert.equal(res.status,200)
+    assert.equal(res.type,'image/'+mime)
+    assert.match(res.response.get('cache-control'),/no-store/)
+    assert.deepEqual(res.body,bytes)
+  }
+  assert.equal((await get('1.0.1')).status,404)
+  enabled=false
+  assert.equal((await get()).status,404)
+  enabled=true
+  row.publishedAt=null
+  assert.equal((await get()).status,404)
+  row.publishedAt=1
+  for(const size of [-1,1.5,256*1024+1]){
+    row.archiveEntries[0].bytes=size
+    assert.equal((await get()).status,404)
+  }
+  await upload(Buffer.from('<svg>invalid</svg>'))
+  assert.equal((await get()).status,404)
+})

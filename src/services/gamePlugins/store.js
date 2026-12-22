@@ -131,12 +131,30 @@ function makeStore({db,friend,notify=async()=>{},now=Date.now,assetSite=process.
       die('游戏包共享上传目录或压缩包暂不可用',503)
     }
   }
-  async function gameBundle(id,v){
+  async function publishedGame(id,v){
     if(!runtimeEnabled||!idOK(id)||!versionOK(v))die('找不到已发布游戏包',404)
     const pointer=await c('catalog').findOne({_id:id,version:v,enabled:true})
     const row=pointer&&await version(id,v)
     if(!row?.publishedAt)die('找不到已发布游戏包',404)
-    return exportBundle(row,id,v)
+    return row
+  }
+  async function gameBundle(id,v){
+    return exportBundle(await publishedGame(id,v),id,v)
+  }
+  async function gameCover(id,v){
+    const row=await publishedGame(id,v)
+    const m=row.manifest
+    const missing=()=>die('封面不可用',404)
+    if(m?.id!==id||m.version!==v||!safePath(m.cover)||!Array.isArray(row.archiveEntries))missing()
+    const mime=CONTENT[posix.extname(m.cover)]
+    const size=row.archiveEntries.find(e=>e.path===m.cover)?.bytes
+    if(!['image/png','image/jpeg','image/webp'].includes(mime)||!Number.isSafeInteger(size)||size<12||size>256*1024)missing()
+    const bytes=await archive.read(row.digest,row.archiveBytes,m.cover,size)
+    if(!bytes||bytes.length!==size)missing()
+    const magic=bytes.subarray(0,12).toString('hex')
+    if(!(mime==='image/png'?magic.startsWith('89504e470d0a1a0a'):
+      mime==='image/jpeg'?magic.startsWith('ffd8ff'):magic.startsWith('52494646')&&magic.endsWith('57454250')))missing()
+    return {mime,bytes}
   }
   async function roomBundle(id,actor){
     if(!runtimeEnabled)die('找不到已发布游戏包',404)
@@ -275,7 +293,7 @@ function makeStore({db,friend,notify=async()=>{},now=Date.now,assetSite=process.
     const entry=row.archiveEntries.find(asset=>asset.path===path)
     return entry?archive.read(row.digest,row.archiveBytes,path,entry.bytes):null
   }
-  return {init,checkAdminStorage,catalog,versions,importZip,preview,previewGet,previewAction,previewBundle,gameBundle,roomBundle,publish,unpublish,invite,list,asset,assetTransport,
+  return {init,checkAdminStorage,catalog,versions,importZip,preview,previewGet,previewAction,previewBundle,gameBundle,gameCover,roomBundle,publish,unpublish,invite,list,asset,assetTransport,
     capabilities:{playerAvailable:runtimeEnabled,previewTransport,...(previewTransport==='bundle'?{previewLimits:PREVIEW_LIMITS}:{})},
     room:async(id,actor)=>roomView(await load(id,actor,false),actor,now()),
     accept:(id,actor)=>change(id,actor,false,R.accepted),

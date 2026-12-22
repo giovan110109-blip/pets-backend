@@ -48,6 +48,12 @@ function createRouter({store,user=getSessionUser,admin=getGamePluginAdmin,assetS
       const games=await store.catalog(String(ctx.state.user._id),register)
       ctx.body=Response.success({games,assetTransport:store.assetTransport})
     })
+    router.get(PLAYER+'/games/:id/:version/cover',p,async ctx=>{
+      const {mime,bytes}=await store.gameCover(ctx.params.id,ctx.params.version)
+      ctx.set('X-Content-Type-Options','nosniff')
+      ctx.type=mime
+      ctx.body=bytes
+    })
     router.get(PLAYER+'/games/:id/:version/bundle',p,deliverBundle(({id,version})=>store.gameBundle(id,version)))
     router.get(PLAYER+'/rooms/:id/bundle',p,deliverBundle(({id},actor)=>store.roomBundle(id,actor)))
     router.post(PLAYER+'/invites',p,wrap(async(_,u,b)=>({room:await store.invite(u,b)})))
